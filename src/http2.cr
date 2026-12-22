@@ -1,0 +1,7 @@
+require "./http2/hpack"
+require "./http2/message"
+require "./http2/rate_limit"
+require "./http2/frame"
+require "./http2/settings"
+require "./http2/stream"
+require "./http2/connection"

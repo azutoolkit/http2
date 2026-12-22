@@ -1,0 +1,472 @@
+require "file_utils"
+require "log/spec"
+require "../spec_helper"
+require "../../src/http2/server"
+require "../support/client"
+
+private alias Code = HTTP2::ErrorCode
+private alias Type = HTTP2::Frame::Type
+private alias Flag = HTTP2::Frame::Flag
+
+private def config(&) : HTTP2::Server::Config
+  HTTP2::Server::Config.new.tap { |config| yield config }
+end
+
+private def goaway_of(client : Client) : Code?
+  client.drain.goaway.try(&.code)
+end
+
+private def eventually(timeout = 2.seconds, &) : Nil
+  deadline = Time.instant + timeout
+  until yield
+    fail "did not happen in #{timeout}" if Time.instant > deadline
+    sleep 5.milliseconds
+  end
+end
+
+describe HTTP2::Server do
+  describe "requests and responses" do
+    it "reach the handlers of an HTTP::Server" do
+      with_server do |address|
+        client = connect(address)
+        response = client.get("/version")
+        response.status.should eq(200)
+        response.text.should eq("HTTP/2.0 GET example.com")
+        response["content-length"].should eq("24")
+        client.get("/address").text.should eq("Socket::IPAddress Socket::IPAddress true")
+      end
+    end
+
+    it "share the port with HTTP/1.1" do
+      with_server do |address, server|
+        HTTP::Client.get("http://#{address}/version").body.should eq("HTTP/1.1 GET #{address}")
+        connect(address).get("/version").status.should eq(200)
+        server.http2_cleartext = false
+        socket = TCPSocket.new(address.address, address.port)
+        socket << HTTP2::PREFACE
+        socket.gets.should eq("HTTP/1.1 400 Bad Request")
+      end
+    end
+
+    it "carry large bodies both ways" do
+      with_server do |address|
+        client = connect(address)
+        client.get("/large").body.size.should eq(1_000_000)
+        body = Random.new(1).hex(200_000)
+        client.wait(client.request("POST", "/echo", body: body)).text.should eq(body)
+      end
+    end
+
+    it "gives the handler a body that came, whole, before the handler ran" do
+      with_server do |address|
+        client = connect(address)
+        client.get("/")
+        both = IO::Memory.new
+        fields = [{":method", "POST"}, {":scheme", "http"}, {":authority", "example.com"}, {":path", "/echo"}]
+        HTTP2::Frame.write_headers(both, 3, HTTP2::HPACK::Encoder.new.encode(fields), false, 16_384)
+        HTTP2::Frame.write(both, Type::DATA, Flag::END_STREAM, 3, "all at once".to_slice)
+        client.io.write(both.to_slice)
+        client.wait(3).text.should eq("all at once")
+      end
+    end
+
+    it "run at the same time on one connection" do
+      gate = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        gate.receive if context.request.path == "/wait"
+        context.response.print(context.request.path)
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        waiting = client.request("GET", "/wait")
+        client.get("/first").text.should eq("/first")
+        gate.send(nil)
+        client.wait(waiting).text.should eq("/wait")
+      end
+    end
+
+    it "have no body for HEAD, 204 and 304" do
+      with_server do |address|
+        client = connect(address)
+        head = client.wait(client.request("HEAD", "/version"))
+        {head.status, head["content-length"], head.body.size}.should eq({200, "25", 0})
+        none = client.get("/204")
+        {none.status, none["content-length"]?, none.body.size}.should eq({204, nil, 0})
+        client.wait(client.request("HEAD", "/large")).body.size.should eq(0)
+      end
+    end
+
+    it "send cookies and headers as HTTP/2 wants them" do
+      with_server do |address|
+        response = connect(address).get("/cookies")
+        response.fields.select { |field| field[0] == "set-cookie" }.map(&.[1]).should eq(["a=1", "b=2"])
+        response["connection"]?.should be_nil
+        response["x-upper"].should eq("Kept")
+        response["content-length"].should eq("0")
+      end
+    end
+
+    it "say 100 when the client waits for it, once the body is read" do
+      with_server do |address|
+        client = connect(address)
+        id = client.request("POST", "/echo", {"expect" => "100-continue"}, end_stream: false)
+        until client.responses.has_key?(id)
+          client.read
+        end
+        client.responses[id].status.should eq(100)
+        client.data(id, "body")
+        response = client.wait(id)
+        response.interim.size.should eq(1)
+        {response.status, response.text}.should eq({200, "body"})
+        # a handler that does not read the body does not ask for it
+        response = client.wait(client.request("POST", "/version", {"expect" => "100-continue"}, end_stream: false))
+        response.interim.should be_empty
+        response.status.should eq(200)
+      end
+    end
+
+    it "end in an error when the handler fails" do
+      with_server do |address|
+        client = connect(address)
+        Log.capture("http2.server") do
+          client.get("/raise").status.should eq(500)
+          client.get("/upgrade").status.should eq(500)
+          # too late for a status: the client must see that it is not whole
+          client.get("/late").reset.should eq(Code::INTERNAL_ERROR)
+        end
+        client.get("/short").reset.should eq(Code::INTERNAL_ERROR)
+        client.get("/none").reset.should eq(Code::INTERNAL_ERROR)
+        client.get("/").text.should eq("hello")
+      end
+    end
+  end
+
+  describe "the connection" do
+    it "ends with a reason when the client breaks the protocol" do
+      with_server do |address|
+        client = connect(address)
+        client.send(Type::DATA, 0_u8, 1, Bytes.new(1))
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
+        client = connect(address, start: false)
+        client.io << HTTP2::PREFACE.sub("SM", "XX") << "\0" * 100
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
+        client = connect(address)
+        # refused before the payload is waited for
+        HTTP2::Frame::Header.new(1_000_000, Type::DATA, 0_u8, 1_u32).write(client.io)
+        goaway_of(client).should eq(Code::FRAME_SIZE_ERROR)
+      end
+    end
+
+    it "ends without a reset for a client still sending, which could lose the reason" do
+      with_server do |address|
+        client = connect(address)
+        client.get("/")
+        client.send(Type::PING, 0_u8, 1, Bytes.new(8))
+        until client.goaway
+          client.read
+        end
+        # a closed socket would answer the first write with a reset, and the next one would fail
+        3.times { client.io.write(Bytes.new(1000)); sleep 5.milliseconds }
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
+      end
+    end
+
+    it "ends when the client goes, and its handlers learn it" do
+      failure = Channel(Exception?).new(1)
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        begin
+          context.request.body.not_nil!.gets_to_end
+          failure.send(nil)
+        rescue ex : IO::Error
+          failure.send(ex)
+        end
+      end
+      with_server(handler: handler) do |address, server|
+        client = connect(address)
+        id = client.request("POST", "/", end_stream: false)
+        client.data(id, "part", end_stream: false)
+        sleep 20.milliseconds
+        client.io.close
+        failure.receive.should be_a(IO::Error)
+        eventually { server.http2_server.connections == 0 }
+      end
+    end
+  end
+
+  describe "time limits" do
+    it "ends a connection that stops in the preface, or before its settings" do
+      with_server(config { |c| c.handshake_timeout = 50.milliseconds }) do |address|
+        client = connect(address, start: false)
+        client.io << HTTP2::PREFACE[0, 10]
+        client.drain
+        client = connect(address, start: false)
+        client.io << HTTP2::PREFACE
+        frame = nil
+        while read = Wire.read?(client.io)
+          frame = read
+        end
+        frame.not_nil!.code.should eq(Code::SETTINGS_TIMEOUT)
+      end
+    end
+
+    it "ends an idle connection, whatever PINGs it gets" do
+      with_server(config { |c| c.idle_timeout = 100.milliseconds }) do |address|
+        client = connect(address)
+        client.get("/").text.should eq("hello")
+        started = Time.instant
+        spawn do
+          40.times { client.send(Type::PING, 0_u8, 0, Bytes.new(8)); sleep 10.milliseconds }
+        rescue IO::Error
+        end
+        goaway_of(client).should eq(Code::NO_ERROR)
+        (Time.instant - started).should be < 300.milliseconds
+      end
+    end
+
+    it "ends a frame that takes too long, though its bytes keep coming" do
+      with_server(config { |c| c.read_timeout = 100.milliseconds }) do |address|
+        client = connect(address)
+        client.get("/")
+        started = Time.instant
+        HTTP2::Frame::Header.new(1000, Type::PING, 0_u8, 0_u32).write(client.io)
+        spawn do
+          60.times { client.io.write_byte(0_u8); sleep 10.milliseconds }
+        rescue IO::Error
+        end
+        client.drain
+        (Time.instant - started).should be < 400.milliseconds
+      end
+    end
+
+    it "ends a header block that is not finished" do
+      with_server(config { |c| c.read_timeout = 100.milliseconds }) do |address|
+        client = connect(address)
+        client.get("/")
+        client.send(Type::HEADERS, 0_u8, 3, Bytes[0x82])
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
+      end
+    end
+
+    it "asks a silent client if it is there, and ends when it is not" do
+      release = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new { |context| release.receive?; context.response.print("done") }
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }, handler) do |address, server|
+        # answers PING while it reads
+        client = connect(address)
+        id = client.request("GET", "/")
+        spawn { sleep 200.milliseconds; release.close }
+        client.wait(id).text.should eq("done")
+      end
+      release = Channel(Nil).new
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }, handler) do |address, server|
+        gone = connect(address)
+        gone.request("GET", "/")
+        eventually { server.http2_server.connections == 1 }
+        eventually { server.http2_server.connections == 0 }
+        release.close
+      end
+    end
+
+    it "gives up a response the client does not take" do
+      failure = Channel(Exception).new(1)
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        begin
+          context.response.write(Bytes.new(200_000))
+        rescue ex : HTTP::Server::ClientError
+          failure.send(ex)
+          raise ex
+        end
+      end
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }, handler) do |address|
+        client = connect(address, [{4_u16, 10_u32}])
+        client.reading = false
+        response = client.wait(client.request("GET", "/"))
+        failure.receive.cause.should be_a(IO::TimeoutError)
+        response.reset.should eq(Code::CANCEL)
+        response.body.size.should eq(10)
+      end
+    end
+
+    it "gives up a short response the client does not take, after its handler returned" do
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }) do |address|
+        client = connect(address, [{4_u16, 0_u32}])
+        client.wait(client.request("GET", "/")).reset.should eq(Code::CANCEL)
+      end
+    end
+
+    it "gives up a request body that does not come" do
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }) do |address|
+        client = connect(address)
+        Log.capture("http2.server") do |logs|
+          client.wait(client.request("POST", "/echo", end_stream: false)).status.should eq(500)
+          logs.check(:error, /Unhandled exception/)
+        end
+        client.get("/").text.should eq("hello")
+      end
+    end
+  end
+
+  it "runs no more handlers at once than streams, though clients cancel" do
+    running = 0
+    most = 0
+    served = 0
+    release = Channel(Nil).new
+    handler = HTTP::Handler::HandlerProc.new do |_|
+      running += 1
+      served += 1
+      most = Math.max(most, running)
+      release.receive?
+      running -= 1
+    end
+    with_server(config { |c| c.max_concurrent_streams = 5 }, handler) do |address|
+      client = connect(address)
+      100.times { client.reset(client.request("GET", "/")) }
+      last = client.request("GET", "/")
+      # cancelled with nothing after them
+      3.times { client.reset(client.request("GET", "/")) }
+      eventually { running == 5 }
+      sleep 50.milliseconds
+      most.should eq(5)
+      release.close
+      client.wait(last).status.should eq(200)
+      # those cancelled before their turn never ran
+      served.should eq(6)
+      most.should eq(5)
+    end
+  end
+
+  describe "#shutdown" do
+    it "lets requests end, and takes no more" do
+      entered = Channel(Nil).new
+      release = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        entered.send(nil)
+        release.receive
+        context.response.print("done")
+      end
+      with_server(handler: handler) do |address, server|
+        client = connect(address)
+        id = client.request("GET", "/")
+        entered.receive
+        finished = Channel(Nil).new
+        spawn { server.http2_server.shutdown(5.seconds); finished.send(nil) }
+        until client.goaway.try(&.number) == id
+          client.read
+        end
+        client.request("GET", "/late")
+        release.send(nil)
+        client.wait(id).text.should eq("done")
+        client.drain
+        client.goaway.try(&.code).should eq(Code::NO_ERROR)
+        client.responses.has_key?(id + 2).should be_false
+        finished.receive
+        server.http2_server.connections.should eq(0)
+      end
+    end
+
+    it "does not wait for clients that are idle or gone" do
+      with_server do |address, server|
+        idle = connect(address)
+        idle.get("/")
+        started = Time.instant
+        # never answers the PING
+        server.http2_server.shutdown(10.seconds)
+        (Time.instant - started).should be < 3.seconds
+        server.http2_server.connections.should eq(0)
+      end
+    end
+
+    it "ends what is left when the time is over" do
+      with_server(handler: HTTP::Handler::HandlerProc.new { |context| context.response.write(Bytes.new(1_000_000)) }) do |address, server|
+        client = connect(address)
+        client.reading = false
+        id = client.request("GET", "/")
+        until client.responses[id].body.size == 65_535
+          client.read
+        end
+        started = Time.instant
+        server.http2_server.shutdown(100.milliseconds)
+        (Time.instant - started).should be < 3.seconds
+        server.http2_server.connections.should eq(0)
+      end
+    end
+  end
+
+  describe "over TLS" do
+    it "is chosen by ALPN, and HTTP/1.1 stays" do
+      with_tls_server do |address|
+        socket = tls(address, "h2")
+        socket.alpn_protocol.should eq("h2")
+        client = Client.new(socket)
+        client.get("/version").text.should eq("HTTP/2.0 GET example.com")
+        client.get("/large").body.size.should eq(1_000_000)
+        client.send(Type::DATA, 0_u8, 9, Bytes.new(1))
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
+
+        socket = tls(address, nil)
+        socket << "GET /version HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
+        socket.flush
+        socket.gets_to_end.should end_with("HTTP/1.1 GET a")
+      end
+    end
+
+    it "is refused with a weak cipher suite" do
+      with_tls_server do |address|
+        { {"AES128-SHA", Code::INADEQUATE_SECURITY}, {"ECDHE-RSA-AES128-SHA", Code::INADEQUATE_SECURITY} }.each do |cipher, code|
+          goaway_of(Client.new(tls(address, "h2", cipher))).should eq(code)
+        end
+        Client.new(tls(address, "h2", "ECDHE-RSA-AES128-GCM-SHA256")).get("/").text.should eq("hello")
+      end
+    end
+
+    it "knows the cipher suites RFC 9113 forbids" do
+      %w(ECDHE-RSA-AES128-GCM-SHA256 ECDHE-ECDSA-CHACHA20-POLY1305 DHE-RSA-AES256-GCM-SHA384 ECDHE-ECDSA-AES128-CCM).each do |name|
+        HTTP2::Server::Transport.adequate_cipher?(name).should be_true
+      end
+      %w(AES128-GCM-SHA256 ECDHE-RSA-AES128-SHA256 DHE-RSA-AES256-SHA ADH-AES128-GCM-SHA256 DES-CBC3-SHA).each do |name|
+        HTTP2::Server::Transport.adequate_cipher?(name).should be_false
+      end
+    end
+  end
+end
+
+private def with_tls_server(&) : Nil
+  directory = File.join(Dir.tempdir, "http2-spec-#{Random.rand(UInt32)}")
+  Dir.mkdir(directory)
+  key, certificate = File.join(directory, "key.pem"), File.join(directory, "cert.pem")
+  status = Process.run("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", certificate])
+  raise "openssl failed" unless status.success?
+  context = OpenSSL::SSL::Context::Server.new
+  context.certificate_chain = certificate
+  context.private_key = key
+  # weak suites, to see them refused
+  context.ciphers = "ALL:@SECLEVEL=0"
+
+  server = HTTP::Server.new do |http|
+    case http.request.path
+    when "/version" then http.response.print("#{http.request.version} #{http.request.method} #{http.request.headers["Host"]}")
+    when "/large"   then http.response.write(Bytes.new(1_000_000))
+    else                 http.response.print("hello")
+    end
+  end
+  server.http2.linger_timeout = 50.milliseconds
+  address = server.bind_tls("127.0.0.1", 0, context)
+  spawn server.listen
+  begin
+    yield address
+  ensure
+    server.close
+    server.http2_server.shutdown(100.milliseconds)
+    FileUtils.rm_rf(directory)
+  end
+end
+
+private def tls(address : Socket::IPAddress, protocol : String?, cipher : String? = nil) : OpenSSL::SSL::Socket::Client
+  context = OpenSSL::SSL::Context::Client.insecure
+  context.alpn_protocol = protocol if protocol
+  if cipher
+    context.ciphers = "#{cipher}:@SECLEVEL=0"
+    context.add_options(OpenSSL::SSL::Options::NO_TLS_V1_3)
+  end
+  OpenSSL::SSL::Socket::Client.new(TCPSocket.new(address.address, address.port), context)
+end

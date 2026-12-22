@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs every case of h2spec (https://github.com/summerwind/h2spec) in strict
+# mode, in cleartext and over TLS. H2SPEC names the binary.
+set -eu
+cd "$(dirname "$0")/.."
+h2spec=${H2SPEC:-h2spec}
+work=$(mktemp -d)
+pids=
+trap 'kill $pids 2>/dev/null || true; rm -rf "$work"' EXIT
+
+crystal build spec/support/conformance_server.cr -o "$work/server"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+
+run() {
+  name=$1 options=$2
+  shift 2
+  "$work/server" "$@" >"$work/$name.port" &
+  pids="$pids $!"
+  while ! [ -s "$work/$name.port" ]; do sleep 0.1; done
+  echo "== $name"
+  # shellcheck disable=SC2086
+  "$h2spec" --strict -h 127.0.0.1 -p "$(cat "$work/$name.port")" $options >"$work/$name.txt" || {
+    sed -n '/^Failures/,$p' "$work/$name.txt"
+    exit 1
+  }
+  tail -n 1 "$work/$name.txt"
+}
+
+run cleartext ""
+run tls "-t -k" "$work/cert.pem" "$work/key.pem"

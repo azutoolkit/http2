@@ -1,0 +1,228 @@
+require "http/server/context"
+require "log"
+require "./body"
+require "./request"
+require "./response"
+require "./transport"
+
+module HTTP2
+  class Server
+    # Serves one connection: a fiber reads, a fiber writes, and each request
+    # has a fiber of its own.
+    # :nodoc:
+    class Session
+      # About how much is written to the socket at once.
+      OUTPUT_SIZE = 65_536
+      # How long the client gets to answer that it knows this server is leaving.
+      NOTICE_TIMEOUT = 1.second
+
+      @transport : Transport
+      @remote_address : Socket::Address?
+      @local_address : Socket::Address?
+      # Requests that wait for a handler to return.
+      @waiting = Deque(Stream).new
+      @running = 0
+      @written = Channel(Nil).new
+      @done = Channel(Nil).new
+
+      def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config)
+        @transport = Transport.new(io)
+        @remote_address = io.remote_address if io.responds_to?(:remote_address)
+        @local_address = io.local_address if io.responds_to?(:local_address)
+        @connection = Connection.new(@config)
+        @mutex = Mutex.new
+        @started = Time.instant
+      end
+
+      # Returns when the connection has ended. The socket is still open.
+      def run : Nil
+        @transport.write_timeout = @config.write_timeout
+        @connection.start
+        spawn write
+        begin
+          read
+        rescue ex : ConnectionError
+          Log.debug { "HTTP/2 connection error: #{ex.code}: #{ex.message}" }
+          @connection.fail(ex)
+        rescue ex : IO::Error | OpenSSL::Error
+          Log.debug(exception: ex) { "HTTP/2 connection lost" }
+        end
+        @connection.close
+        @written.receive?
+        @transport.linger(@config.linger_timeout)
+      ensure
+        @connection.close
+        @done.close
+      end
+
+      # Lets the client finish what it began, for *timeout* at most.
+      def shutdown(timeout : Time::Span) : Nil
+        deadline = Time.instant + timeout
+        @connection.prepare_to_leave
+        return if ended?(within: Math.min(timeout, NOTICE_TIMEOUT))
+
+        @connection.leave
+        @transport.stop_reading if @connection.finished?
+        return if ended?(within: deadline - Time.instant)
+
+        @connection.close
+        @transport.stop_reading
+        return if ended?(within: @config.linger_timeout)
+        @transport.abort
+        @done.receive?
+      end
+
+      private def ended?(within timeout : Time::Span) : Bool
+        select
+        when @done.receive?
+          true
+        when timeout(Math.max(timeout, Time::Span.zero))
+          false
+        end
+      end
+
+      # --------------------------------------------------------- reading
+
+      private def read : Nil
+        if @config.require_adequate_tls? && !@transport.adequate?
+          raise ConnectionError.new(ErrorCode::INADEQUATE_SECURITY, "TLS version or cipher suite")
+        end
+
+        preface = Bytes.new(PREFACE.bytesize)
+        return unless @transport.read(preface, @started + @config.handshake_timeout)
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "invalid connection preface") unless preface == PREFACE.to_slice
+
+        bytes = Bytes.new(Frame::HEADER_SIZE)
+        buffer = Bytes.empty
+        until @connection.finished?
+          return unless wait_for_frame(bytes)
+          deadline = Time.instant + @config.read_timeout
+          return unless @transport.read(bytes + 1, deadline)
+          header = Frame::Header.parse(bytes)
+          @connection.check(header)
+          buffer = Bytes.new(Math.max(header.length, 1024)) if header.length > buffer.size
+          payload = buffer[0, header.length]
+          return unless @transport.read(payload, deadline)
+
+          if stream = @connection.receive(header, payload)
+            dispatch(stream)
+          end
+          @connection.wait_for_room
+        end
+      end
+
+      # Reads the first byte of a frame. False when the connection should end.
+      private def wait_for_frame(bytes : Bytes) : Bool
+        block_deadline = Time.instant + @config.read_timeout if @connection.in_header_block?
+        loop do
+          idle_since = @connection.idle_since
+          deadline = block_deadline
+          deadline ||= @started + @config.handshake_timeout unless @connection.ready?
+          deadline ||= idle_since + @config.idle_timeout if idle_since
+          deadline ||= Time.instant + @config.stall_timeout
+          begin
+            return @transport.read(bytes[0, 1], deadline)
+          rescue IO::TimeoutError
+            raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "unfinished header block") if block_deadline
+            raise ConnectionError.new(ErrorCode::SETTINGS_TIMEOUT, "no SETTINGS") unless @connection.ready?
+            # requests may have ended, or begun, during the wait
+            next if @connection.idle_since != idle_since
+            return false if idle_since
+            # the client may just be waiting for its response, or be gone
+            return false unless @connection.ping
+          end
+        end
+      end
+
+      # --------------------------------------------------------- writing
+
+      private def write : Nil
+        buffer = IO::Memory.new
+        loop do
+          closed = @connection.closed?
+          @connection.take(buffer, OUTPUT_SIZE)
+          if buffer.size > 0
+            @transport.io.write(buffer.to_slice)
+            @transport.io.flush
+            buffer.clear
+          elsif closed
+            break
+          else
+            # an idle connection holds no memory for this
+            buffer = IO::Memory.new
+            @connection.output.receive
+          end
+        end
+      rescue ex : IO::Error | OpenSSL::Error
+        Log.debug(exception: ex) { "HTTP/2 connection lost" }
+        @connection.close
+        @transport.abort
+      ensure
+        @written.close
+      end
+
+      # -------------------------------------------------------- handling
+
+      private def dispatch(stream : Stream) : Nil
+        @mutex.synchronize do
+          if @running >= @config.max_concurrent_streams
+            # those cancelled while they waited will never run
+            @waiting.reject! { |waiting| !@connection.open?(waiting) }
+            @waiting.push(stream)
+            return
+          end
+          @running += 1
+        end
+        spawn handle(stream)
+      end
+
+      private def dispatch_waiting : Nil
+        stream = @mutex.synchronize do
+          loop do
+            waiting = @waiting.shift?
+            break waiting if waiting.nil? || @connection.open?(waiting)
+          end.tap { |found| @running -= 1 unless found }
+        end
+        spawn handle(stream) if stream
+      end
+
+      private def handle(stream : Stream) : Nil
+        head = stream.request
+        if stream.body?
+          expects_continue = head.headers["Expect"]?.try(&.compare("100-continue", case_insensitive: true)) == 0
+          body = Body.new(@connection, stream, @config.stall_timeout, expects_continue)
+        end
+        request = Request.new(head, body, @remote_address, @local_address)
+        response = Response.new(@connection, stream, body, @config.stall_timeout)
+        context = HTTP::Server::Context.new(request, response, remote_address: @remote_address, local_address: @local_address)
+        Log.with_context { call(context, response, stream) }
+        response.wait
+      rescue ex : IO::Error
+        Log.debug(exception: ex) { "HTTP/2 response not sent" }
+        @connection.cancel(stream, ErrorCode::CANCEL)
+      rescue ex
+        Log.error(exception: ex) { "Unhandled exception" }
+        @connection.cancel(stream, ErrorCode::INTERNAL_ERROR)
+      ensure
+        dispatch_waiting
+      end
+
+      private def call(context : HTTP::Server::Context, response : Response, stream : Stream) : Nil
+        @handler.call(context)
+        response.output.close
+      rescue ex : HTTP::Server::ClientError
+        Log.debug(exception: ex.cause) { ex.message }
+        raise IO::Error.new(ex.message, ex)
+      rescue ex
+        # a client that goes away is not a fault of the handler
+        raise ex if ex.is_a?(IO::Error) && !@connection.open?(stream)
+        Log.error(exception: ex) { "Unhandled exception on HTTP::Handler" }
+        begin
+          response.abort
+        rescue ex : HTTP::Server::ClientError
+          raise IO::Error.new(ex.message, ex)
+        end
+      end
+    end
+  end
+end

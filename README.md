@@ -1,3 +1,100 @@
 # http2
 
+[![CI](https://github.com/azutoolkit/http2/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/azutoolkit/http2/actions/workflows/ci.yml)
+
 An HTTP/2 server (RFC 9113) and HPACK (RFC 7541) for Crystal, written on the standard library alone.
+
+## Requirements
+
+* Crystal 1.22.1 or newer.
+
+## Usage
+
+```yaml
+dependencies:
+  http2:
+    github: azutoolkit/http2
+```
+
+`require "http2/server"` teaches the standard library's `HTTP::Server` to speak HTTP/2. Over TLS, clients that ask for
+it (ALPN `h2`) get HTTP/2 and the others HTTP/1.1, on the same port and through the same handlers:
+
+```crystal
+require "http2/server"
+
+server = HTTP::Server.new do |context|
+  context.response.content_type = "text/plain"
+  context.response.print "Hello over #{context.request.version}"
+end
+
+context = OpenSSL::SSL::Context::Server.new
+context.certificate_chain = "cert.pem"
+context.private_key = "key.pem"
+
+server.http2.max_concurrent_streams = 50
+server.bind_tls("0.0.0.0", 8443, context)
+server.listen
+```
+
+Behind a proxy that speaks HTTP/2 without TLS, set `server.http2_cleartext = true`: clients that start with the HTTP/2
+preface ("prior knowledge") get HTTP/2.
+
+`server.close` tells HTTP/2 clients to open no more requests and serves those in flight. To wait for them before the
+program exits, call `server.http2_server.shutdown` after it.
+
+`HTTP2::Server#serve(io)` serves one connection on any `IO`, without `HTTP::Server`.
+
+## Limits
+
+`HTTP2::Server::Config` bounds what a client can make the server hold or do. The defaults are meant for a server exposed
+to the Internet.
+
+| Option | Default | |
+|---|---|---|
+| `max_concurrent_streams` | 100 | requests at once on a connection; also how many handlers run for it |
+| `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
+| `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers |
+| `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
+| `handshake_timeout` | 10 s | the preface and the first SETTINGS |
+| `read_timeout` | 30 s | the rest of a frame, or of a header section |
+| `write_timeout` | 30 s | one write to the socket |
+| `stall_timeout` | 30 s | a handler waiting for the client; a silent client with requests in flight is sent a PING |
+| `idle_timeout` | 60 s | a connection without requests, whatever else it sends |
+| `drain_timeout` | 30 s | requests in flight at shutdown |
+| `linger_timeout` | 1 s | reading on after an error, so that the client gets to see the reason |
+| `reset_burst`, `reset_rate` | 200, 10/s | requests that end in a reset, by the client or because of it; a request served gives one back |
+| `control_burst`, `control_rate` | 1000, 33/s | PING, SETTINGS, PRIORITY, empty and unknown frames, needless WINDOW_UPDATEs |
+| `max_queued_replies` | 1000 | answers waiting for a client that does not read |
+| `require_adequate_tls?` | true | refuse what RFC 9113, section 9.2, calls inadequate |
+
+## What is not implemented
+
+* A client. The specs have a small one.
+* Server push, and priorities by dependencies, which RFC 9113 deprecates: they are checked, then ignored.
+* `Upgrade: h2c`, which RFC 9113 removed, and extended CONNECT (WebSockets over HTTP/2). WebSocket clients use HTTP/1.1.
+* Trailers of responses. Those of requests are checked and dropped.
+
+## Conformance
+
+* `crystal spec`: every example of RFC 7541, appendix C, in both directions; the rules of RFC 9113 frame by frame; the
+  floods and time limits above; a server over real sockets, in cleartext and TLS; and a fuzzer (`FUZZ_SECONDS=60` for a
+  longer run, `FUZZ_SEED` to repeat one).
+* [h2spec](https://github.com/summerwind/h2spec) 2.6.0 in strict mode: 147 of 147 cases, in cleartext and over TLS.
+  `script/h2spec` runs it.
+* Interoperates with curl and nghttp2 (`nghttp`, `h2load`) and with Python's `h2`.
+
+## Design
+
+`HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
+tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and one for each request.
+
+The defences and the scheduling owe ideas, not code, to three implementations worth reading: Rust's
+[http2](https://docs.rs/http2), [Netty](https://netty.io) and [h2o](https://github.com/h2o/h2o).
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+MIT, see [LICENSE](LICENSE)

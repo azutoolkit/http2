@@ -1,0 +1,166 @@
+require "http/headers"
+
+module HTTP2
+  # What makes a list of fields a well-formed HTTP message (RFC 9113, section
+  # 8), and the way to and from the standard library's headers. HTTP/3 has the
+  # same rules (RFC 9114, section 4).
+  module Message
+    # A list of fields that is not a well-formed message.
+    class Malformed < Exception
+    end
+
+    alias Fields = Array({String, String})
+
+    # Fields that speak about an HTTP/1 connection: refused in requests, left
+    # out of responses (RFC 9113, section 8.2.2).
+    CONNECTION_FIELDS = {"connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"}
+
+    # The head of a request. *resource* is the authority for CONNECT and the
+    # path otherwise.
+    record Request, method : String, resource : String, headers : HTTP::Headers, content_length : UInt64?
+
+    # Raises `Malformed` when *fields* are not those of a request.
+    def self.request(fields : Fields) : Request
+      method = scheme = path = authority = nil
+      headers = HTTP::Headers.new
+      cookies = nil
+      regular = false
+
+      fields.each do |name, value|
+        check_value(name, value)
+
+        if name.starts_with?(':')
+          raise Malformed.new("pseudo-header field after a regular one") if regular
+          case name
+          when ":method"    then method = once(name, method, value)
+          when ":scheme"    then scheme = once(name, scheme, value)
+          when ":path"      then path = once(name, path, value)
+          when ":authority" then authority = once(name, authority, value)
+          else                   raise Malformed.new("unknown pseudo-header field")
+          end
+          next
+        end
+
+        regular = true
+        check_name(name)
+        if name == "cookie"
+          # split by clients for compression (RFC 9113, section 8.2.3)
+          (cookies ||= [] of String) << value
+        else
+          add(headers, name, value)
+        end
+      end
+
+      add(headers, "Cookie", cookies.join("; ")) if cookies
+      raise Malformed.new("no :method") unless method
+      raise Malformed.new("invalid :method") unless token?(method)
+      check_authority(headers, authority, required: method == "CONNECT" || scheme.in?("http", "https"))
+
+      if method == "CONNECT"
+        raise Malformed.new("CONNECT without :authority") unless authority
+        raise Malformed.new("CONNECT with :scheme or :path") if scheme || path
+        resource = authority
+      else
+        raise Malformed.new("no :scheme") unless scheme
+        raise Malformed.new("no :path") unless path
+        check_path(path, method)
+        resource = path
+      end
+
+      Request.new(method, resource, headers, content_length(headers))
+    end
+
+    # Checks a trailer section and returns it as headers.
+    def self.trailers(fields : Fields) : HTTP::Headers
+      headers = HTTP::Headers.new
+      fields.each do |name, value|
+        raise Malformed.new("pseudo-header field in a trailer section") if name.starts_with?(':')
+        check_name(name)
+        check_value(name, value)
+        add(headers, name, value)
+      end
+      headers
+    end
+
+    # The fields of a response.
+    def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
+      fields = [{":status", status.code.to_s}]
+      headers.each do |name, values|
+        name = name.downcase
+        next if CONNECTION_FIELDS.includes?(name)
+        values.each { |value| fields << {name, value.strip(" \t")} }
+      end
+      fields
+    end
+
+    private def self.once(name : String, current : String?, value : String) : String
+      raise Malformed.new("#{name} given twice") if current
+      raise Malformed.new("empty #{name}") if value.empty?
+      value
+    end
+
+    private def self.add(headers : HTTP::Headers, name : String, value : String) : Nil
+      headers.add(name, value)
+    rescue ArgumentError
+      raise Malformed.new("invalid field")
+    end
+
+    private def self.check_name(name : String) : Nil
+      # uppercase letters are not allowed (RFC 9113, section 8.2.1)
+      raise Malformed.new("invalid field name") unless token?(name) && name.each_byte.none? { |byte| 0x41 <= byte <= 0x5a }
+      raise Malformed.new("field of an HTTP/1 connection") if CONNECTION_FIELDS.includes?(name)
+    end
+
+    private def self.check_value(name : String, value : String) : Nil
+      raise Malformed.new("te other than trailers") if name == "te" && value != "trailers"
+      return if value.empty?
+      if value.byte_at(0).in?(0x20, 0x09) || value.byte_at(value.bytesize - 1).in?(0x20, 0x09)
+        raise Malformed.new("field value with a space at an end")
+      end
+      value.each_byte do |byte|
+        # no control characters but the tab (RFC 9110, section 5.5)
+        raise Malformed.new("invalid field value") if (byte < 0x20 && byte != 0x09) || byte == 0x7f
+      end
+    end
+
+    # The authority of a request is in :authority, or in Host for a request
+    # converted from HTTP/1. When both are there they must agree.
+    private def self.check_authority(headers : HTTP::Headers, authority : String?, required : Bool) : Nil
+      hosts = headers.get?("Host")
+      raise Malformed.new("Host given twice") if hosts && hosts.size > 1
+      host = hosts.try(&.first)
+
+      if authority
+        raise Malformed.new("invalid :authority") if authority.includes?('@') || authority.each_byte.any? { |byte| byte <= 0x20 }
+        raise Malformed.new("Host differs from :authority") if host && host.compare(authority, case_insensitive: true) != 0
+        headers["Host"] = authority
+      elsif required
+        raise Malformed.new("neither :authority nor Host") if host.nil? || host.empty?
+      end
+    end
+
+    private def self.check_path(path : String, method : String) : Nil
+      return if path == "*" && method == "OPTIONS"
+      raise Malformed.new("invalid :path") if !path.starts_with?('/') || path.each_byte.any? { |byte| byte <= 0x20 }
+    end
+
+    private def self.content_length(headers : HTTP::Headers) : UInt64?
+      return unless values = headers.get?("Content-Length")
+      value = values.first
+      unless values.all?(value) && value.bytesize.in?(1..19) && value.each_byte.all? { |byte| 0x30 <= byte <= 0x39 }
+        raise Malformed.new("invalid content-length")
+      end
+      value.to_u64
+    end
+
+    private def self.token?(text : String) : Bool
+      return false if text.empty?
+      text.each_byte.all? do |byte|
+        case byte
+        when 0x30..0x39, 0x41..0x5a, 0x61..0x7a then true
+        else                                         "!#$%&'*+-.^_`|~".to_slice.includes?(byte)
+        end
+      end
+    end
+  end
+end

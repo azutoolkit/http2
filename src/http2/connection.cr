@@ -1,0 +1,717 @@
+require "./frame"
+require "./hpack"
+require "./message"
+require "./rate_limit"
+require "./server/config"
+require "./settings"
+require "./stream"
+
+module HTTP2
+  # The server's side of an HTTP/2 connection (RFC 9113), without its socket:
+  # frames go in with `receive`, and what there is to send comes out of `take`.
+  # Handlers use `respond`, `write`, `finish`, `read` and `cancel`.
+  #
+  # Every method may be called from any fiber. None of them waits.
+  # :nodoc:
+  class Connection
+    # Frames that end a client which sends them over and over, all of them empty.
+    MAX_EMPTY_DATA_FRAMES = 10
+    # The largest identifier of a stream.
+    MAX_STREAM_ID = 0x7fff_ffff_u32
+    # WINDOW_UPDATE frames that are useful for each DATA frame sent.
+    UPDATES_PER_FRAME =     10
+    MAX_UPDATE_CREDIT = 10_000
+    # Bytes besides DATA that may wait for a client before no more is read
+    # from it: see `wait_for_room`.
+    MAX_CONTROL_SIZE = 262_144
+
+    # Signalled when there is something to `take`.
+    getter output = Channel(Nil).new(1)
+    # Signalled when the control frames were taken.
+    @room = Channel(Nil).new(1)
+
+    # The header block being received.
+    private class Block
+      getter stream_id : UInt32
+      getter? end_stream : Bool
+      getter dependency : UInt32?
+      getter bytes = IO::Memory.new
+      property frames = 0
+
+      def initialize(@stream_id, @end_stream, @dependency)
+      end
+    end
+
+    @streams = {} of UInt32 => Stream
+    @idle_since : Time::Instant = Time.instant
+    # Streams with something to send that their own window allows.
+    @ready = Deque(Stream).new
+    # Frames to send before any DATA, in order.
+    @control = IO::Memory.new
+    # Answers in `@control`.
+    @replies = 0
+
+    @peer = PeerSettings.new
+    @peer_ready = false
+    @peer_leaving = false
+    @settings_acknowledged = false
+    @block : Block?
+    @empty_data_frames = 0
+    @send_window = Flow::SendWindow.new
+    @update_credit = 0
+
+    # The highest stream opened by the client, and the highest one served.
+    @last_seen = 0_u32
+    @last_served = 0_u32
+    # Streams this server reset: what the client sent before it knew is ignored.
+    @reset_streams = Deque(UInt32).new
+
+    @max_block_size : Int64
+    @max_block_frames : Int64
+
+    @pings = 0_u64
+    @pings_answered = 0_u64
+    # The last stream served, once the client was told there won't be more.
+    @final_stream : UInt32?
+    @preparing_to_leave = false
+    @closed = false
+
+    def initialize(@config : Server::Config = Server::Config.new)
+      @mutex = Mutex.new
+      @decoder = HPACK::Decoder.new
+      @encoder = HPACK::Encoder.new
+      @receive_window = Flow::ReceiveWindow.new(Math.max(@config.connection_window_size, Flow::DEFAULT_WINDOW))
+      # the client doesn't know this server's settings until it says so
+      @stream_window = Flow::DEFAULT_WINDOW
+      @resets = RateLimit.new(@config.reset_burst, @config.reset_rate)
+      @control_frames = RateLimit.new(@config.control_burst, @config.control_rate)
+      # what is over the limit is still decoded, up to here
+      @max_block_size = Math.max(@config.max_header_list_size, Frame::DEFAULT_MAX_SIZE).to_i64 * 4
+      @max_block_frames = Math.max(5_i64, @max_block_size // Frame::DEFAULT_MAX_SIZE * 5 // 4)
+    end
+
+    # Sends this server's settings: its part of the connection preface.
+    def start : Nil
+      sending do
+        Frame.write_settings(@control, {
+          {PeerSettings::MAX_CONCURRENT_STREAMS, @config.max_concurrent_streams.to_u32},
+          {PeerSettings::INITIAL_WINDOW_SIZE, @config.stream_window_size.to_u32},
+          {PeerSettings::MAX_HEADER_LIST_SIZE, @config.max_header_list_size.to_u32},
+        })
+        extra = @config.connection_window_size - Flow::DEFAULT_WINDOW
+        Frame.write_window_update(@control, 0_u32, extra) if extra > 0
+      end
+    end
+
+    # Since when no request is in flight. Nil while one is.
+    def idle_since : Time::Instant?
+      @mutex.synchronize { @idle_since if @streams.empty? }
+    end
+
+    # Whether the client sent its settings.
+    def ready? : Bool
+      @mutex.synchronize { @peer_ready }
+    end
+
+    # Whether a header block has begun and not ended.
+    def in_header_block? : Bool
+      @mutex.synchronize { !@block.nil? }
+    end
+
+    def closed? : Bool
+      @mutex.synchronize { @closed }
+    end
+
+    # Whether one side is leaving and the last request was served.
+    def finished? : Bool
+      @mutex.synchronize { @closed || ((@peer_leaving || !@final_stream.nil?) && @streams.empty?) }
+    end
+
+    # ------------------------------------------------------ from the client
+
+    # Checks the header of a frame, before its payload is read.
+    def check(header : Frame::Header) : Nil
+      return if header.length <= Frame::DEFAULT_MAX_SIZE
+      raise ConnectionError.new(ErrorCode::FRAME_SIZE_ERROR, "frame of #{header.length} bytes")
+    end
+
+    # Takes a frame. Returns a stream when it completed the head of a request.
+    #
+    # Raises `ConnectionError` when the connection can't go on: see `fail`.
+    def receive(header : Frame::Header, payload : Bytes) : Stream?
+      @mutex.synchronize do
+        return if @closed
+        begin
+          process(header, payload)
+        rescue ex : StreamError
+          refuse(ex)
+        end
+      end
+    end
+
+    # Waits while too much is waiting for the client: one that sends requests and
+    # reads no responses must not fill the memory.
+    def wait_for_room : Nil
+      until @mutex.synchronize { @closed || @control.size < MAX_CONTROL_SIZE }
+        @room.receive
+      end
+    end
+
+    private def process(header : Frame::Header, payload : Bytes) : Stream?
+      type = header.type
+      unless @peer_ready || (type == Frame::Type::SETTINGS && !header.flag?(Frame::Flag::ACK))
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "the first frame is not SETTINGS")
+      end
+      if block = @block
+        unless type == Frame::Type::CONTINUATION && header.stream_id == block.stream_id
+          raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "frame type #{type} inside a header block")
+        end
+        return receive_continuation(block, header, payload)
+      end
+
+      case type
+      when Frame::Type::HEADERS       then return receive_headers(header, payload)
+      when Frame::Type::DATA          then receive_data(header, payload)
+      when Frame::Type::WINDOW_UPDATE then receive_window_update(header, payload)
+      when Frame::Type::SETTINGS      then receive_settings(header, payload)
+      when Frame::Type::RST_STREAM    then receive_reset(header, payload)
+      when Frame::Type::PING          then receive_ping(header, payload)
+      when Frame::Type::PRIORITY      then receive_priority(header, payload)
+      when Frame::Type::GOAWAY
+        Frame::GoAway.parse(header, payload)
+        @peer_leaving = true
+      when Frame::Type::PUSH_PROMISE
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "PUSH_PROMISE from a client")
+      when Frame::Type::CONTINUATION
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "CONTINUATION outside a header block")
+      else
+        # unknown types are ignored (RFC 9113, section 5.5)
+        spend_control
+      end
+      nil
+    end
+
+    private def receive_headers(header : Frame::Header, payload : Bytes) : Stream?
+      frame = Frame::Headers.parse(header, payload)
+      id = header.stream_id
+      raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "client opened stream #{id}") if id.even?
+      return receive_block(id, frame.fragment, frame.end_stream, frame.dependency) if frame.end_headers
+
+      block = @block = Block.new(id, frame.end_stream, frame.dependency)
+      extend_block(block, frame.fragment)
+      nil
+    end
+
+    private def receive_continuation(block : Block, header : Frame::Header, payload : Bytes) : Stream?
+      extend_block(block, payload)
+      return unless header.flag?(Frame::Flag::END_HEADERS)
+      @block = nil
+      receive_block(block.stream_id, block.bytes.to_slice, block.end_stream?, block.dependency)
+    end
+
+    private def extend_block(block : Block, fragment : Bytes) : Nil
+      block.frames += 1
+      if block.frames > @max_block_frames || block.bytes.size + fragment.size > @max_block_size
+        raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "endless header block")
+      end
+      block.bytes.write(fragment)
+    end
+
+    private def receive_block(id : UInt32, bytes : Bytes, end_stream : Bool, dependency : UInt32?) : Stream?
+      # decoded whatever becomes of it, or the next block could not be
+      block = begin
+        @decoder.decode(bytes, @config.max_header_list_size)
+      rescue ex : HPACK::Error
+        raise ConnectionError.new(ErrorCode::COMPRESSION_ERROR, ex.message || "invalid header block")
+      end
+
+      if stream = @streams[id]?
+        receive_trailers(stream, block, end_stream)
+        nil
+      elsif id > @last_seen
+        open(id, block, end_stream, dependency)
+      else
+        on_closed_stream(id)
+        nil
+      end
+    end
+
+    private def open(id : UInt32, block : HPACK::Decoder::Block, end_stream : Bool, dependency : UInt32?) : Stream?
+      @last_seen = id
+      # the client was told this stream would not be served
+      return if @final_stream
+
+      raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "stream depends on itself") if dependency == id
+      raise StreamError.new(id, ErrorCode::REFUSED_STREAM, "too many streams") if @streams.size >= @config.max_concurrent_streams
+      return refuse_large(id, end_stream) if block.too_large?
+
+      request = well_formed(id) { Message.request(block.fields) }
+      if end_stream && request.content_length.try(&.> 0)
+        raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
+      end
+
+      stream = Stream.new(id, Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size))
+      stream.request = request
+      stream.body = !end_stream
+      stream.state = stream.state.remote_ended if end_stream
+      @streams[id] = stream
+      @last_served = id
+      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
+      stream
+    end
+
+    # Answers a request whose header section is over the limit.
+    private def refuse_large(id : UInt32, end_stream : Bool) : Nil
+      fields = [{":status", "431"}, {"content-length", "0"}]
+      Frame.write_headers(@control, id, @encoder.encode(fields), true, @peer.max_frame_size)
+      reset(id, ErrorCode::NO_ERROR) unless end_stream
+      count_reply
+      spend_reset
+      wake
+    end
+
+    private def receive_trailers(stream : Stream, block : HPACK::Decoder::Block, end_stream : Bool) : Nil
+      raise StreamError.new(stream.id, ErrorCode::STREAM_CLOSED, "HEADERS after the end of the request") unless stream.state.receiving?
+      raise StreamError.new(stream.id, ErrorCode::PROTOCOL_ERROR, "second HEADERS that does not end the request") unless end_stream
+      raise StreamError.new(stream.id, ErrorCode::ENHANCE_YOUR_CALM, "trailer section over the limit") if block.too_large?
+      well_formed(stream.id) { Message.trailers(block.fields) }
+      end_request(stream)
+    end
+
+    private def well_formed(id : UInt32, &)
+      yield
+    rescue ex : Message::Malformed
+      raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, ex.message || "malformed message")
+    end
+
+    private def receive_data(header : Frame::Header, payload : Bytes) : Nil
+      frame = Frame::Data.parse(header, payload)
+      # what the connection's window counts does not depend on the stream
+      raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "more data than the connection allows") unless @receive_window.receive(payload.size)
+
+      stream = @streams[header.stream_id]?
+      unless stream && stream.state.receiving? && stream.receive_window.receive(payload.size)
+        # nobody will read it
+        reclaim(payload.size)
+        return on_closed_stream(header.stream_id) unless stream
+        raise StreamError.new(stream.id, ErrorCode::STREAM_CLOSED, "DATA after the end of the request") unless stream.state.receiving?
+        raise StreamError.new(stream.id, ErrorCode::FLOW_CONTROL_ERROR, "more data than the stream allows")
+      end
+
+      count_empty(frame)
+      reclaim(frame.padding, stream) if frame.padding > 0
+      stream.received_size += frame.data.size
+      if (expected = stream.request.content_length) && stream.received_size > expected
+        reclaim(frame.data.size)
+        raise StreamError.new(stream.id, ErrorCode::PROTOCOL_ERROR, "body larger than content-length")
+      end
+      stream.received.write(frame.data)
+      end_request(stream) if frame.end_stream
+      stream.notify_readable
+    end
+
+    private def count_empty(frame : Frame::Data) : Nil
+      if !frame.data.empty? || frame.end_stream
+        @empty_data_frames = 0
+        return
+      end
+      spend_control
+      @empty_data_frames += 1
+      raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "too many empty DATA frames") if @empty_data_frames > MAX_EMPTY_DATA_FRAMES
+    end
+
+    private def end_request(stream : Stream) : Nil
+      if (expected = stream.request.content_length) && stream.received_size != expected
+        raise StreamError.new(stream.id, ErrorCode::PROTOCOL_ERROR, "body smaller than content-length")
+      end
+      stream.state = stream.state.remote_ended
+      stream.notify_readable
+    end
+
+    private def receive_window_update(header : Frame::Header, payload : Bytes) : Nil
+      # the more was sent, the more of these are useful
+      @update_credit > 0 ? (@update_credit -= 1) : spend_control
+      increment = Frame::WindowUpdate.parse(header, payload).increment
+
+      if header.stream_id == 0
+        raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "connection window too large") unless @send_window.grow(increment)
+        wake unless @ready.empty?
+      elsif stream = @streams[header.stream_id]?
+        raise StreamError.new(stream.id, ErrorCode::FLOW_CONTROL_ERROR, "stream window too large") unless stream.send_window.grow(increment)
+        enqueue(stream)
+      else
+        on_closed_stream(header.stream_id, harmless: true)
+      end
+    end
+
+    private def receive_settings(header : Frame::Header, payload : Bytes) : Nil
+      frame = Frame::Settings.parse(header, payload)
+      return settings_acknowledged if frame.ack
+
+      spend_control
+      @peer_ready = true
+      window = @peer.initial_window_size
+      Frame.write_settings_ack(@control)
+      count_reply
+      frame.values.each { |id, value| @peer.apply(id, value) }
+      @encoder.limit = @peer.header_table_size
+      resize_send_windows(@peer.initial_window_size - window)
+      wake
+    end
+
+    private def resize_send_windows(difference : Int64) : Nil
+      return if difference == 0
+      @streams.each_value do |stream|
+        raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "stream window too large") unless stream.send_window.grow(difference)
+        enqueue(stream)
+      end
+    end
+
+    private def settings_acknowledged : Nil
+      return spend_control if @settings_acknowledged
+      @settings_acknowledged = true
+      @stream_window = @config.stream_window_size
+      @streams.each_value(&.receive_window.resize(@stream_window))
+    end
+
+    private def receive_reset(header : Frame::Header, payload : Bytes) : Nil
+      Frame::RstStream.parse(header, payload)
+      if stream = @streams[header.stream_id]?
+        remove(stream, "the client cancelled the request")
+        spend_reset
+      else
+        on_closed_stream(header.stream_id, harmless: true)
+        spend_control
+      end
+    end
+
+    private def receive_ping(header : Frame::Header, payload : Bytes) : Nil
+      ping = Frame::Ping.parse(header, payload)
+      spend_control
+      if ping.ack
+        return if ping.data != @pings
+        @pings_answered = @pings
+        # the client knows now that it must not open streams
+        say_last_stream if @preparing_to_leave
+      else
+        Frame.write_ping(@control, ping.data, ack: true)
+        count_reply
+        wake
+      end
+    end
+
+    private def receive_priority(header : Frame::Header, payload : Bytes) : Nil
+      spend_control
+      frame = Frame::Priority.parse(header, payload)
+      raise StreamError.new(header.stream_id, ErrorCode::PROTOCOL_ERROR, "stream depends on itself") if frame.dependency == header.stream_id
+    end
+
+    # A frame for a stream that is not open. Those a client may send before it
+    # knows that the stream ended are *harmless*.
+    private def on_closed_stream(id : UInt32, harmless : Bool = false) : Nil
+      raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "frame on idle stream #{id}") if id > @last_seen || id.even?
+      return if harmless || @reset_streams.includes?(id)
+      return if (final = @final_stream) && id > final
+      raise ConnectionError.new(ErrorCode::STREAM_CLOSED, "frame on closed stream #{id}")
+    end
+
+    # Ends the stream an error is about.
+    private def refuse(error : StreamError) : Nil
+      # nothing was opened that could be reset
+      raise ConnectionError.new(error.code, error.message || "") if error.stream_id > @last_seen
+      if stream = @streams[error.stream_id]?
+        remove(stream, error.message || "stream error")
+      end
+      reset(error.stream_id, error.code)
+      count_reply
+      spend_reset
+      wake
+    end
+
+    private def spend_control : Nil
+      raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "too many frames without use") unless @control_frames.spend?
+    end
+
+    private def spend_reset : Nil
+      raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "too many requests reset") unless @resets.spend?
+    end
+
+    private def count_reply : Nil
+      @replies += 1
+      raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "answers are not read") if @replies > @config.max_queued_replies
+    end
+
+    # --------------------------------------------------------- to the client
+
+    # Writes to *io* what can be sent now, about *room* bytes at most. The
+    # streams take turns, a frame each.
+    def take(io : IO::Memory, room : Int32) : Nil
+      @mutex.synchronize do
+        loop do
+          take_control(io)
+          break if io.size >= room || !take_data(io)
+        end
+      end
+    end
+
+    private def take_control(io : IO::Memory) : Nil
+      return if @control.size == 0
+      io.write(@control.to_slice)
+      @control.clear
+      @replies = 0
+      signal(@room)
+    end
+
+    # Writes one DATA frame. False when none can be sent.
+    private def take_data(io : IO::Memory) : Bool
+      @ready.size.times do
+        stream = @ready.shift
+        size = Math.min(stream.outgoing.size, Frame::DEFAULT_MAX_SIZE).to_i64
+        size = Math.min(size, Math.min(stream.send_window.available, @send_window.available))
+        if size <= 0 && !stream.outgoing.empty?
+          # waits for the connection's window here, for its own outside
+          stream.send_window.available > 0 ? @ready.push(stream) : (stream.queued = false)
+          next
+        end
+
+        send_data(io, stream, Math.max(size, 0).to_i)
+        return true
+      end
+      false
+    end
+
+    private def send_data(io : IO::Memory, stream : Stream, size : Int32) : Nil
+      last = stream.ending? && size == stream.outgoing.size
+      Frame.write(io, Frame::Type::DATA, last ? Frame::Flag::END_STREAM : Frame::Flag::NONE, stream.id, stream.outgoing.peek(size))
+      stream.outgoing.skip(size)
+      stream.send_window.spend(size)
+      @send_window.spend(size)
+      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
+
+      stream.queued = false
+      last ? end_response(stream) : enqueue(stream)
+      stream.notify_writable
+    end
+
+    # Puts a stream in the queue, if it has something to send that its window
+    # allows.
+    private def enqueue(stream : Stream) : Nil
+      return if stream.queued? || !stream.state.sending?
+      if stream.outgoing.empty?
+        return unless stream.ending?
+      else
+        return unless stream.send_window.available > 0
+      end
+      stream.queued = true
+      @ready.push(stream)
+      wake
+    end
+
+    # ---------------------------------------------------- from the handlers
+
+    # Sends the head of a response, or an interim one.
+    def respond(stream : Stream, fields : Message::Fields, end_stream : Bool) : Nil
+      sending do
+        check_open(stream)
+        Frame.write_headers(@control, stream.id, @encoder.encode(fields), end_stream, @peer.max_frame_size)
+        end_response(stream) if end_stream
+      end
+    end
+
+    # Takes as much of *slice* as there is room for. Returns how much.
+    def write(stream : Stream, slice : Bytes) : Int32
+      @mutex.synchronize do
+        check_open(stream)
+        count = Math.min(slice.size, @config.send_buffer_size - stream.outgoing.size)
+        return 0 if count <= 0
+        stream.outgoing.write(slice[0, count])
+        enqueue(stream)
+        count
+      end
+    end
+
+    # Ends the response after what was written.
+    def finish(stream : Stream) : Nil
+      @mutex.synchronize do
+        check_open(stream)
+        stream.ending = true
+        enqueue(stream)
+      end
+    end
+
+    # Whether the client was sent the whole response. Raises when it won't be.
+    def answered?(stream : Stream) : Bool
+      @mutex.synchronize do
+        next true if stream.answered?
+        if failure = stream.failure
+          raise IO::Error.new(failure)
+        end
+        false
+      end
+    end
+
+    def open?(stream : Stream) : Bool
+      @mutex.synchronize { !stream.state.closed? }
+    end
+
+    # Reads from the body of a request. Returns 0 at its end, and nil when the
+    # rest did not arrive yet.
+    def read(stream : Stream, slice : Bytes) : Int32?
+      @mutex.synchronize do
+        if failure = stream.failure
+          raise IO::Error.new(failure)
+        end
+        count = stream.received.read(slice)
+        if count > 0
+          reclaim(count, stream)
+          count
+        elsif !stream.state.receiving?
+          0
+        end
+      end
+    end
+
+    # Cuts a response short.
+    def cancel(stream : Stream, code : ErrorCode) : Nil
+      sending do
+        next unless @streams.has_key?(stream.id)
+        remove(stream, "the request was cancelled")
+        reset(stream.id, code)
+      end
+    end
+
+    # ------------------------------------------------- the connection's end
+
+    # Asks the client if it is still there. False when it did not answer the
+    # last time.
+    def ping : Bool
+      sending do
+        return false if @pings != @pings_answered
+        send_ping
+        true
+      end
+    end
+
+    def ping_answered? : Bool
+      @mutex.synchronize { @pings == @pings_answered }
+    end
+
+    # Tells the client to open no more streams. Those it opened before it knew
+    # are served; its answer to a PING says that it knows.
+    def prepare_to_leave : Nil
+      sending do
+        next if @closed || @preparing_to_leave
+        @preparing_to_leave = true
+        Frame.write_goaway(@control, MAX_STREAM_ID, ErrorCode::NO_ERROR)
+        send_ping
+      end
+    end
+
+    # Leaves without waiting for that answer.
+    def leave : Nil
+      sending { say_last_stream unless @closed }
+    end
+
+    # Tells the client which stream is the last one that will be served.
+    private def say_last_stream : Nil
+      return if @final_stream
+      final = @final_stream = @last_served
+      Frame.write_goaway(@control, final, ErrorCode::NO_ERROR)
+      wake
+    end
+
+    # Ends the connection because of an error.
+    def fail(error : ConnectionError) : Nil
+      close(error.code, error.message || "")
+    end
+
+    # Ends the connection. What there is to `take` tells the client why.
+    def close(code : ErrorCode = ErrorCode::NO_ERROR, reason : String = "") : Nil
+      sending do
+        next if @closed
+        @closed = true
+        Frame.write_goaway(@control, @final_stream || @last_served, code, reason) unless @final_stream && code.no_error?
+        @streams.values.each { |stream| remove(stream, "the connection ended") }
+        signal(@room)
+      end
+    end
+
+    private def sending(&)
+      @mutex.synchronize do
+        begin
+          yield
+        ensure
+          wake
+        end
+      end
+    end
+
+    private def wake : Nil
+      signal(@output)
+    end
+
+    private def signal(channel : Channel(Nil)) : Nil
+      select
+      when channel.send(nil)
+      else
+        # signalled already
+      end
+    end
+
+    private def send_ping : Nil
+      @pings += 1
+      Frame.write_ping(@control, @pings, ack: false)
+    end
+
+    private def check_open(stream : Stream) : Nil
+      raise IO::Error.new(stream.failure || "the response has ended") unless stream.state.sending? && !stream.ending?
+    end
+
+    private def end_response(stream : Stream) : Nil
+      stream.answered = true
+      stream.state = stream.state.local_ended
+      @resets.earn
+      # a client still sending its request must stop (RFC 9113, section 8.1)
+      reset(stream.id, ErrorCode::NO_ERROR) unless stream.state.closed?
+      remove(stream, stream.state.closed? && stream.received.empty? ? nil : "the response has ended")
+      # the answer wakes the fiber that reads, which ends the connection
+      send_ping if @final_stream && @streams.empty?
+    end
+
+    private def reset(id : UInt32, code : ErrorCode) : Nil
+      Frame.write_rst_stream(@control, id, code)
+      @reset_streams.push(id)
+      @reset_streams.shift if @reset_streams.size > 2 * @config.max_concurrent_streams
+    end
+
+    private def remove(stream : Stream, failure : String?) : Nil
+      @streams.delete(stream.id)
+      @idle_since = Time.instant if @streams.empty?
+      @ready.delete(stream) if stream.queued?
+      stream.queued = false
+      stream.state = Stream::State::Closed
+      stream.failure = failure
+      unread = stream.received.size
+      stream.received.clear
+      stream.outgoing.clear
+      reclaim(unread)
+      stream.notify_readable
+      stream.notify_writable
+    end
+
+    # Gives the client back what was received and dealt with.
+    private def reclaim(size : Int32, stream : Stream? = nil) : Nil
+      return if size == 0
+      if (increment = @receive_window.reclaim(size)) > 0
+        Frame.write_window_update(@control, 0_u32, increment)
+        wake
+      end
+      return unless stream && stream.state.receiving?
+
+      if (increment = stream.receive_window.reclaim(size)) > 0
+        Frame.write_window_update(@control, stream.id, increment)
+        wake
+      end
+    end
+  end
+end
