@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: crystallang/crystal:${{ matrix.crystal }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crystal: [1.22.1, latest]
+    steps:
+      - uses: actions/checkout@v7
+      - run: crystal tool format --check src spec samples
+      - run: crystal build --no-codegen samples/server.cr
+      - run: crystal spec
+        env:
+          FUZZ_SECONDS: 20
+
+  h2spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: crystallang/crystal:1.22.1
+    env:
+      H2SPEC_VERSION: 2.6.0
+      H2SPEC_SHA256: 157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install h2spec
+        run: |
+          command -v curl || (apt-get update && apt-get install -y curl)
+          curl -fsSL -o h2spec.tar.gz "https://github.com/summerwind/h2spec/releases/download/v$H2SPEC_VERSION/h2spec_linux_amd64.tar.gz"
+          echo "$H2SPEC_SHA256  h2spec.tar.gz" | sha256sum -c
+          mkdir -p bin && tar xzf h2spec.tar.gz -C bin
+      - run: script/h2spec
+        env:
+          H2SPEC: bin/h2spec
