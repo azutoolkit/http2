@@ -10,6 +10,8 @@ module HTTP2
     INITIAL_WINDOW_SIZE    = 0x4_u16
     MAX_FRAME_SIZE         = 0x5_u16
     MAX_HEADER_LIST_SIZE   = 0x6_u16
+    # RFC 9218, section 2.1
+    NO_RFC7540_PRIORITIES = 0x9_u16
 
     getter header_table_size = 4096_u32
     getter initial_window_size : Int64 = Flow::DEFAULT_WINDOW.to_i64
@@ -22,6 +24,8 @@ module HTTP2
         @header_table_size = value
       when ENABLE_PUSH
         raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "SETTINGS_ENABLE_PUSH is #{value}") if value > 1
+      when NO_RFC7540_PRIORITIES
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "SETTINGS_NO_RFC7540_PRIORITIES is #{value}") if value > 1
       when INITIAL_WINDOW_SIZE
         raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS_INITIAL_WINDOW_SIZE is #{value}") if value > Flow::MAX_WINDOW
         @initial_window_size = value.to_i64

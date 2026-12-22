@@ -7,7 +7,7 @@ module HTTP2
       @stream_output : Output
 
       # :nodoc:
-      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @timeout : Time::Span)
+      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace)
         @stream_output = uninitialized Output
         super(IO::Memory.new(0), "HTTP/2.0")
         @output = @stream_output = Output.new(self)
@@ -50,8 +50,25 @@ module HTTP2
       # :nodoc:
       def wait : Nil
         until @connection.answered?(@stream)
-          @stream.wait_writable(@timeout)
+          wait_for_client
         end
+      end
+
+      # Sends *headers* before the response, in one with status 103 (RFC 8297):
+      # `Link` fields, for what the client can load while the handler works.
+      # It may be done several times, until the response begins.
+      def early_hints(headers : HTTP::Headers) : Nil
+        raise IO::Error.new("Headers already sent") if started? || closed?
+        @connection.respond(@stream, Message.response(HTTP::Status::EARLY_HINTS, headers), end_stream: false)
+      end
+
+      private def wait_for_client : Nil
+        @pace.moved(@connection.progress(@stream))
+        @pace.wait { |left| @stream.wait_writable(left) }
+      rescue ex : IO::TimeoutError
+        # it may have waited for its turn
+        @pace.moved(@connection.progress(@stream))
+        raise ex if @pace.over?
       end
 
       # HEAD, 204 and 304 have none, whatever the handler writes.
@@ -76,7 +93,7 @@ module HTTP2
         until slice.empty?
           count = @connection.write(@stream, slice)
           slice += count
-          @stream.wait_writable(@timeout) if count == 0
+          wait_for_client if count == 0
         end
       end
 

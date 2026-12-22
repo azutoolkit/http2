@@ -72,6 +72,13 @@ class Peer
     send(Type::RST_STREAM, 0_u8, id, uint32(8))
   end
 
+  def priority_update(id : Int, value : String, on : Int = 0) : Nil
+    send(Type::PRIORITY_UPDATE, 0_u8, on, Bytes.new(4 + value.bytesize).tap { |bytes|
+      uint32(id).copy_to(bytes)
+      value.to_slice.copy_to(bytes + 4)
+    })
+  end
+
   def ping(ack = false, data = Bytes.new(8)) : Nil
     send(Type::PING, ack ? Flag::ACK : 0_u8, 0, data)
   end

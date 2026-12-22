@@ -45,10 +45,16 @@ module HTTP2
       end
 
       # Counts data dealt with. Returns the increment to send to the peer, or 0.
-      def reclaim(size : Int32) : Int32
+      # It doubles the window as well, while that is under *limit*.
+      def reclaim(size : Int32, limit : Int32 = 0) : Int32
         @reclaimed += size
         return 0 if @reclaimed == 0 || @reclaimed < @size // 2
         increment = @reclaimed
+        if limit > @size
+          wider = Math.min(@size.to_i64 * 2, limit).to_i
+          increment += wider - @size
+          @size = wider
+        end
         @reclaimed = 0
         @available += increment
         increment

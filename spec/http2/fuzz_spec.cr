@@ -52,7 +52,8 @@ private class Fuzzer
     when 86...89 then on_stream { |id| padded(id) }
     when 89...91 then @peer.settings_ack
     when 91...94 then split
-    when 94...96 then on_stream { |id| @peer.send(Type::PRIORITY, 0_u8, id, @random.random_bytes(5)) }
+    when 94      then @peer.priority_update(@random.rand(@next_id + 6) | 1, ["u=0", "u=7, i", "i", "?"].sample(@random))
+    when 95      then on_stream { |id| @peer.send(Type::PRIORITY, 0_u8, id, @random.random_bytes(5)) }
     when 96...98 then @peer.send(@random.rand(10..255).to_u8, @random.rand(256).to_u8, @random.rand(20), @random.random_bytes(10))
     when 98      then @peer.connection.prepare_to_leave if @random.rand(10) == 0
     else
@@ -73,6 +74,7 @@ private class Fuzzer
     fields = @random.next_bool ? Peer::GET : Peer::POST
     case @random.rand(8)
     when 0 then fields + [{"x-large", "a" * @random.rand(0..3000)}]
+    when 3 then fields + [{"priority", "u=#{@random.rand(8)}#{", i" if @random.next_bool}"}]
     when 1 then fields + [{"content-length", @random.rand(0..5).to_s}]
     when 2 then fields + [{"Bad", "1"}]
     else        fields + [{"x-#{@random.rand(30)}", @random.rand(100).to_s}]

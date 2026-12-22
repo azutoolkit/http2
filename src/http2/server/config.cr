@@ -13,7 +13,8 @@ module HTTP2
       property max_header_list_size : Int32 = 16_384
 
       # Bytes of a request body received ahead of the handler, for one request
-      # and for the whole connection.
+      # and for the whole connection. While its handler keeps up, one request
+      # may come to use three quarters of the connection's.
       property stream_window_size : Int32 = 262_144
       property connection_window_size : Int32 = 1_048_576
 
@@ -21,7 +22,8 @@ module HTTP2
       # once there are more.
       property send_buffer_size : Int32 = 65_536
 
-      # Time for the client's preface and its first SETTINGS frame.
+      # Time for the client's preface and its first SETTINGS frame. In an
+      # `HTTP::Server`, also for the TLS handshake, whatever comes after it.
       property handshake_timeout : Time::Span = 10.seconds
 
       # Time for the rest of a frame, or of a header section, that has begun.
@@ -35,6 +37,12 @@ module HTTP2
       # silent with requests in flight before the client is asked if it is
       # still there.
       property stall_timeout : Time::Span = 30.seconds
+
+      # Bytes a second a client must send of a request body a handler waits for,
+      # or take of a response, once `stall_timeout` is used up: every wait counts
+      # against it, and what moves gives time back. A response that waits only
+      # because others are sent first is not slow. 0: any byte is enough.
+      property min_transfer_rate : Int32 = 1024
 
       # Time a connection may stay without a request in flight.
       property idle_timeout : Time::Span = 60.seconds

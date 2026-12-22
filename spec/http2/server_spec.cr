@@ -125,6 +125,22 @@ describe HTTP2::Server do
       end
     end
 
+    it "hint at what to load before they are ready" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        response = context.response
+        response = response.as(HTTP2::Server::Response)
+        response.early_hints(HTTP::Headers{"Link" => "</app.css>; rel=preload; as=style"})
+        response.print("page")
+        response.flush
+        expect_raises(IO::Error, "already sent") { response.early_hints(HTTP::Headers.new) }
+      end
+      with_server(handler: handler) do |address|
+        response = connect(address).get("/")
+        response.interim.should eq([[{":status", "103"}, {"link", "</app.css>; rel=preload; as=style"}]])
+        {response.status, response.text}.should eq({200, "page"})
+      end
+    end
+
     it "end in an error when the handler fails" do
       with_server do |address|
         client = connect(address)
@@ -294,6 +310,56 @@ describe HTTP2::Server do
       end
     end
 
+    it "gives up a request body, and a response, that move too slowly" do
+      slow = config { |c| c.stall_timeout = 100.milliseconds; c.min_transfer_rate = 1000 }
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        context.request.method == "POST" ? context.request.body.try(&.skip_to_end) : context.response.write(Bytes.new(200_000))
+      end
+      with_server(slow, handler) do |address|
+        client = connect(address, [{4_u16, 10_u32}])
+        client.reading = false
+        upload = client.request("POST", "/", end_stream: false)
+        download = client.request("GET", "/")
+        # each byte comes well within `stall_timeout`
+        spawn do
+          100.times do
+            client.data(upload, "a", end_stream: false)
+            client.window_update(download, 1)
+            sleep 10.milliseconds
+          end
+        rescue IO::Error
+        end
+        started = Time.instant
+        Log.capture("http2.server") do
+          client.wait(upload).status.should eq(500)
+          client.wait(download).reset.should eq(Code::CANCEL)
+        end
+        (Time.instant - started).should be < 600.milliseconds
+      end
+    end
+
+    it "lets go on what moves fast enough, and what waits for its turn" do
+      steady = config { |c| c.stall_timeout = 60.milliseconds; c.min_transfer_rate = 1000 }
+      with_server(steady) do |address|
+        client = connect(address)
+        id = client.request("POST", "/echo", end_stream: false)
+        20.times { client.data(id, "a" * 100, end_stream: false); sleep 10.milliseconds }
+        client.data(id, "")
+        client.wait(id).body.size.should eq(2000)
+        # the first is sent whole, slowly: the second does nothing wrong
+        client.reading = false
+        first = client.request("GET", "/large", {"priority" => "u=0"})
+        second = client.request("GET", "/large", {"priority" => "u=7"})
+        client.window_update(first, 1_000_000)
+        client.window_update(second, 1_000_000)
+        spawn do
+          60.times { client.window_update(0, 34_000); sleep 5.milliseconds }
+        end
+        client.wait(first).body.size.should eq(1_000_000)
+        client.wait(second).body.size.should eq(1_000_000)
+      end
+    end
+
     it "gives up a request body that does not come" do
       with_server(config { |c| c.stall_timeout = 50.milliseconds }) do |address|
         client = connect(address)
@@ -410,6 +476,27 @@ describe HTTP2::Server do
       end
     end
 
+    it "ends a handshake that takes too long, though its bytes keep coming" do
+      with_tls_server do |address, server|
+        server.http2.handshake_timeout = 100.milliseconds
+        socket = TCPSocket.new(address.address, address.port)
+        socket.read_timeout = 2.seconds
+        started = Time.instant
+        # the beginning of a large record
+        socket.write(Bytes[22, 3, 1, 2, 0, 1, 0, 1, 252, 3, 3])
+        spawn do
+          100.times { socket.write_byte(0_u8); sleep 10.milliseconds }
+        rescue IO::Error
+        end
+        begin
+          socket.getb_to_end
+        rescue ex : IO::Error
+          raise ex if ex.is_a?(IO::TimeoutError)
+        end
+        (Time.instant - started).should be < 400.milliseconds
+      end
+    end
+
     it "is refused with a weak cipher suite" do
       with_tls_server do |address|
         { {"AES128-SHA", Code::INADEQUATE_SECURITY}, {"ECDHE-RSA-AES128-SHA", Code::INADEQUATE_SECURITY} }.each do |cipher, code|
@@ -453,7 +540,7 @@ private def with_tls_server(&) : Nil
   address = server.bind_tls("127.0.0.1", 0, context)
   spawn server.listen
   begin
-    yield address
+    yield address, server
   ensure
     server.close
     server.http2_server.shutdown(100.milliseconds)

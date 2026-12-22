@@ -42,6 +42,20 @@ preface ("prior knowledge") get HTTP/2.
 `server.close` tells HTTP/2 clients to open no more requests and serves those in flight. To wait for them before the
 program exits, call `server.http2_server.shutdown` after it.
 
+### The order of responses
+
+Clients say what they need first with the `Priority` header and PRIORITY_UPDATE frames
+([RFC 9218](https://www.rfc-editor.org/rfc/rfc9218)), as browsers do: the most urgent responses are sent first. Of those
+as urgent, the ones the client can use in parts share the connection, and the others are sent whole, one after the other.
+
+A handler can tell the client what to load before the response is ready, with 103 Early Hints:
+
+```crystal
+if (response = context.response).is_a?(HTTP2::Server::Response)
+  response.early_hints(HTTP::Headers{"Link" => "</app.css>; rel=preload; as=style"})
+end
+```
+
 `HTTP2::Server#serve(io)` serves one connection on any `IO`, without `HTTP::Server`.
 
 ## Limits
@@ -53,24 +67,25 @@ to the Internet.
 |---|---|---|
 | `max_concurrent_streams` | 100 | requests at once on a connection; also how many handlers run for it |
 | `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
-| `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers |
+| `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers; one whose handler keeps up may use three quarters of the connection's |
 | `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
-| `handshake_timeout` | 10 s | the preface and the first SETTINGS |
+| `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |
 | `read_timeout` | 30 s | the rest of a frame, or of a header section |
 | `write_timeout` | 30 s | one write to the socket |
 | `stall_timeout` | 30 s | a handler waiting for the client; a silent client with requests in flight is sent a PING |
+| `min_transfer_rate` | 1024 B/s | request bodies and responses slower than this end once their waits add up to `stall_timeout`; 0 turns it off |
 | `idle_timeout` | 60 s | a connection without requests, whatever else it sends |
 | `drain_timeout` | 30 s | requests in flight at shutdown |
 | `linger_timeout` | 1 s | reading on after an error, so that the client gets to see the reason |
 | `reset_burst`, `reset_rate` | 200, 10/s | requests that end in a reset, by the client or because of it; a request served gives one back |
-| `control_burst`, `control_rate` | 1000, 33/s | PING, SETTINGS, PRIORITY, empty and unknown frames, needless WINDOW_UPDATEs |
+| `control_burst`, `control_rate` | 1000, 33/s | PING, SETTINGS, PRIORITY, empty and unknown frames, needless WINDOW_UPDATEs; PRIORITY_UPDATE has a count of its own |
 | `max_queued_replies` | 1000 | answers waiting for a client that does not read |
 | `require_adequate_tls?` | true | refuse what RFC 9113, section 9.2, calls inadequate |
 
 ## What is not implemented
 
 * A client. The specs have a small one.
-* Server push, and priorities by dependencies, which RFC 9113 deprecates: they are checked, then ignored.
+* Server push, and the priorities by dependencies of old HTTP/2, which RFC 9113 deprecates: they are checked, then ignored.
 * `Upgrade: h2c`, which RFC 9113 removed, and extended CONNECT (WebSockets over HTTP/2). WebSocket clients use HTTP/1.1.
 * Trailers of responses. Those of requests are checked and dropped.
 

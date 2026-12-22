@@ -26,6 +26,17 @@ describe HTTP2::Flow do
       window.available.should eq(100)
     end
 
+    it "doubles up to a limit" do
+      window = HTTP2::Flow::ReceiveWindow.new(100)
+      window.receive(100)
+      window.reclaim(40, 300).should eq(0)
+      window.reclaim(60, 300).should eq(200)
+      window.receive(200)
+      window.reclaim(200, 300).should eq(300)
+      window.receive(300)
+      window.reclaim(300, 300).should eq(300)
+    end
+
     it "sends no update of zero" do
       HTTP2::Flow::ReceiveWindow.new(1).reclaim(0).should eq(0)
     end

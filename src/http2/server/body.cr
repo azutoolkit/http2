@@ -3,17 +3,18 @@ module HTTP2
     # The body of a request.
     # :nodoc:
     class Body < IO
-      def initialize(@connection : Connection, @stream : Stream, @timeout : Time::Span, @expects_continue : Bool)
+      def initialize(@connection : Connection, @stream : Stream, @pace : Pace, @expects_continue : Bool)
       end
 
       def read(slice : Bytes) : Int32
         return 0 if slice.empty?
         loop do
           if count = @connection.read(@stream, slice)
+            @pace.moved(count)
             return count
           end
           continue if @expects_continue
-          @stream.wait_readable(@timeout)
+          @pace.wait { |left| @stream.wait_readable(left) }
         end
       end
 

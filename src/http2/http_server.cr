@@ -31,7 +31,7 @@ class HTTP::Server
     io.sync = false if io.is_a?(IO::Buffered)
     if io.is_a?(OpenSSL::SSL::Socket::Server)
       begin
-        io.accept
+        within_handshake_timeout(io) { io.accept }
       rescue ex
         Log.debug(exception: ex) { "Error during SSL handshake" }
         return
@@ -46,6 +46,22 @@ class HTTP::Server
       io.close
     rescue IO::Error | OpenSSL::SSL::Error
     end
+  end
+
+  # A client may take its time for each byte: only a clock of its own bounds the
+  # whole handshake.
+  private def within_handshake_timeout(io : OpenSSL::SSL::Socket::Server, &) : Nil
+    done = Channel(Nil).new
+    spawn do
+      select
+      when done.receive?
+      when timeout(http2.handshake_timeout)
+        HTTP2::Server::Transport.new(io).abort unless done.closed?
+      end
+    end
+    yield
+  ensure
+    done.try(&.close)
   end
 
   # No HTTP/1 request begins like this: the method PRI is reserved.
