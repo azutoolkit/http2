@@ -1,7 +1,7 @@
 module HTTP2
-  # Bytes on their way through: written at one end, read at the other. Keeps its
-  # memory until `clear`, as what is sent in parts would ask for it again and
-  # again.
+  # Bytes on their way through: written at one end, read at the other. An empty
+  # one keeps its memory until `trim`, as what comes in parts would ask for it
+  # again and again.
   # :nodoc:
   class ByteQueue
     getter size = 0
@@ -9,6 +9,11 @@ module HTTP2
     # Used in a circle: what does not fit at its end goes on at its beginning.
     @buffer = Bytes.empty
     @start = 0
+
+    # The memory it holds.
+    def capacity : Int32
+      @buffer.size
+    end
 
     def empty? : Bool
       @size == 0
@@ -51,6 +56,11 @@ module HTTP2
       @start = 0 if @size == 0
     end
 
+    # Gives up its memory if it is empty and holds more than *limit*.
+    def trim(limit : Int32 = 0) : Nil
+      @buffer = Bytes.empty if @size == 0 && @buffer.size > limit
+    end
+
     def clear : Nil
       @buffer = Bytes.empty
       @start = 0
@@ -58,7 +68,7 @@ module HTTP2
     end
 
     private def grow(needed : Int32) : Nil
-      size = Math.max(needed, @buffer.size * 2)
+      size = Math.pw2ceil(needed)
       # not set to zero: no more is read from it than was written
       buffer = Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
       first = peek(@size)

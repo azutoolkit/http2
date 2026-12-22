@@ -87,6 +87,7 @@ describe HTTP2::Server do
 
     it "hold nothing of other ones, though their memory is used again" do
       secret = "secret" * 5000
+      strays = 0
       handler = HTTP::Handler::HandlerProc.new do |context|
         response = context.response
         case context.request.path
@@ -98,6 +99,14 @@ describe HTTP2::Server do
           response.print(secret)
           response.reset
           response.print("clean")
+        when "/stray"
+          # a fiber the handler forgot, of a request the client cancels
+          spawn do
+            loop { response.write(secret.to_slice) }
+          rescue HTTP::Server::ClientError | IO::Error
+            strays += 1
+          end
+          sleep 1.millisecond
         when "/late"
           response.print("clean")
           response.close
@@ -105,14 +114,14 @@ describe HTTP2::Server do
           expect_raises(IO::Error) { response.print(secret) }
         else
           # in small pieces, over a moment
-          20.times { response.print("clean"); Fiber.yield }
+          20.times { response.print(context.request.query); sleep 100.microseconds }
         end
       end
       with_server(handler: handler) do |address|
         client = connect(address)
         Log.capture("http2.server") do
           20.times do |i|
-            ids = %w(/secret /clean /raise /reset /late /clean /secret /clean).map { |path| {path, client.request("GET", path)} }
+            ids = %w(/clean?1 /secret /raise /reset /late /clean?2 /secret /clean?3).map { |path| {path, client.request("GET", path)} }
             client.reset(ids[6][1]) if i.odd?
             ids.each do |path, id|
               next if id == ids[6][1]
@@ -120,11 +129,24 @@ describe HTTP2::Server do
               case path
               when "/secret" then response.text.should eq(secret)
               when "/raise"  then response.text.should_not contain("secret")
-              when "/clean"  then response.text.should eq("clean" * 20)
+              when /clean/   then response.text.should eq(path[-1].to_s * 20)
               else                response.text.should eq("clean")
               end
             end
+            stray = client.request("GET", "/stray")
+            until client.responses[stray].body.size > 0
+              client.read
+            end
+            client.reset(stray)
+            %w(/clean?4 /reset).each { |path| client.get(path).text.should_not contain("secret") }
           end
+          # each was refused
+          limit = Time.instant + 2.seconds
+          while strays < 20 && Time.instant < limit
+            sleep 1.millisecond
+          end
+          strays.should eq(20)
+          (limit - Time.instant).should be > 1.5.seconds
         end
       end
     end

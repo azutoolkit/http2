@@ -17,6 +17,10 @@ module HTTP2
   class Connection
     # Frames that end a client which sends them over and over, all of them empty.
     MAX_EMPTY_DATA_FRAMES = 10
+    # The memory a request body may keep for what comes next once it was read:
+    # that of a few streams, or, when there are more, a frame's for each.
+    KEPT_MEMORY = 1_048_576
+    FEW_STREAMS =         2
     # The largest identifier of a stream.
     MAX_STREAM_ID = 0x7fff_ffff_u32
     # WINDOW_UPDATE frames that are useful for each DATA frame sent.
@@ -643,6 +647,7 @@ module HTTP2
         end
         count = stream.received.read(slice)
         if count > 0
+          stream.received.trim(@streams.size > FEW_STREAMS ? Frame::DEFAULT_MAX_SIZE : KEPT_MEMORY)
           reclaim(count, stream)
           count
         elsif !stream.state.receiving?
@@ -719,8 +724,19 @@ module HTTP2
       end
     end
 
-    # Has the fiber that writes look for something to `take`.
-    def wake : Nil
+    # Gives up memory that is only there to be used again. The fiber that writes
+    # is woken, as it has some too.
+    def rest : Nil
+      @mutex.synchronize do
+        @streams.each_value do |stream|
+          stream.received.trim
+          stream.outgoing.trim
+        end
+      end
+      wake
+    end
+
+    private def wake : Nil
       signal(@output)
     end
 

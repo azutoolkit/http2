@@ -170,8 +170,7 @@ module HTTP2
       private def rest : Nil
         @resting = true
         @buffers.clear
-        # the writer has some of its own
-        @connection.wake
+        @connection.rest
       end
 
       # --------------------------------------------------------- writing
