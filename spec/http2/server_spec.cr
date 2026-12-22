@@ -33,7 +33,7 @@ describe HTTP2::Server do
         response.status.should eq(200)
         response.text.should eq("HTTP/2.0 GET example.com")
         response["content-length"].should eq("24")
-        client.get("/address").text.should eq("Socket::IPAddress Socket::IPAddress")
+        client.get("/address").text.should eq("Socket::IPAddress Socket::IPAddress true")
       end
     end
 
@@ -144,16 +144,16 @@ describe HTTP2::Server do
       end
     end
 
-    it "gets to the client even when it is sending" do
+    it "ends without a reset for a client still sending, which could lose the reason" do
       with_server do |address|
         client = connect(address)
-        client.request("POST", "/version", end_stream: false)
+        client.get("/")
         client.send(Type::PING, 0_u8, 1, Bytes.new(8))
-        500.times do
-          client.io.write(Bytes.new(1000))
-        rescue IO::Error
-          break
+        until client.goaway
+          client.read
         end
+        # a closed socket would answer the first write with a reset, and the next one would fail
+        3.times { client.io.write(Bytes.new(1000)); sleep 5.milliseconds }
         goaway_of(client).should eq(Code::PROTOCOL_ERROR)
       end
     end
@@ -210,9 +210,10 @@ describe HTTP2::Server do
       end
     end
 
-    it "ends a frame and a header block that take too long, even byte by byte" do
-      with_server(config { |c| c.read_timeout = 100.milliseconds }) do |address, server|
+    it "ends a frame that takes too long, though its bytes keep coming" do
+      with_server(config { |c| c.read_timeout = 100.milliseconds }) do |address|
         client = connect(address)
+        client.get("/")
         started = Time.instant
         HTTP2::Frame::Header.new(1000, Type::PING, 0_u8, 0_u32).write(client.io)
         spawn do
@@ -221,11 +222,15 @@ describe HTTP2::Server do
         end
         client.drain
         (Time.instant - started).should be < 400.milliseconds
+      end
+    end
 
+    it "ends a header block that is not finished" do
+      with_server(config { |c| c.read_timeout = 100.milliseconds }) do |address|
         client = connect(address)
-        client.send(Type::HEADERS, 0_u8, 1, Bytes[0x82])
-        client.drain
-        eventually { server.http2_server.connections == 0 }
+        client.get("/")
+        client.send(Type::HEADERS, 0_u8, 3, Bytes[0x82])
+        goaway_of(client).should eq(Code::PROTOCOL_ERROR)
       end
     end
 
@@ -304,6 +309,8 @@ describe HTTP2::Server do
       client = connect(address)
       100.times { client.reset(client.request("GET", "/")) }
       last = client.request("GET", "/")
+      # cancelled with nothing after them
+      3.times { client.reset(client.request("GET", "/")) }
       eventually { running == 5 }
       sleep 50.milliseconds
       most.should eq(5)

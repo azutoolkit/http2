@@ -77,7 +77,9 @@ describe HTTP2::Connection do
       peer.request(3, [{":path", "/"}])
       peer.request!(5, Peer::POST, end_stream: false)
       peer.request(5, [{"x-sum", "1"}], end_stream: false)
-      peer.said.should eq(["RST_STREAM 3 PROTOCOL_ERROR", "RST_STREAM 5 PROTOCOL_ERROR"])
+      peer.request!(7, Peer::POST, end_stream: false)
+      peer.request(7, [{"x-large", "a" * 20_000}])
+      peer.said.should eq(["RST_STREAM 3 PROTOCOL_ERROR", "RST_STREAM 5 PROTOCOL_ERROR", "RST_STREAM 7 ENHANCE_YOUR_CALM"])
     end
 
     it "is refused when malformed, and the connection goes on" do

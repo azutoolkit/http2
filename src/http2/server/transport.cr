@@ -9,6 +9,15 @@ module HTTP2
       getter io : IO
 
       def initialize(@io : IO)
+        disable_delay
+      end
+
+      # Many frames are small, and must not wait until the client has
+      # acknowledged the ones before.
+      private def disable_delay : Nil
+        socket.as?(TCPSocket).try(&.tcp_nodelay=(true))
+      rescue IO::Error
+        # the client is gone already
       end
 
       # The socket below TLS.

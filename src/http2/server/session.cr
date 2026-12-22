@@ -192,7 +192,7 @@ module HTTP2
           expects_continue = head.headers["Expect"]?.try(&.compare("100-continue", case_insensitive: true)) == 0
           body = Body.new(@connection, stream, @config.stall_timeout, expects_continue)
         end
-        request = Request.new(head, body)
+        request = Request.new(head, body, @remote_address, @local_address)
         response = Response.new(@connection, stream, body, @config.stall_timeout)
         context = HTTP::Server::Context.new(request, response, remote_address: @remote_address, local_address: @local_address)
         Log.with_context { call(context, response, stream) }

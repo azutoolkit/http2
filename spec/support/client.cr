@@ -189,7 +189,9 @@ def with_server(config : HTTP2::Server::Config = HTTP2::Server::Config.new, hand
 end
 
 def connect(address : Socket::IPAddress, settings = [] of {UInt16, UInt32}, start = true) : Client
-  Client.new(TCPSocket.new(address.address, address.port), settings, start)
+  socket = TCPSocket.new(address.address, address.port)
+  socket.tcp_nodelay = true
+  Client.new(socket, settings, start)
 end
 
 private def answer(context : HTTP::Server::Context) : Nil
@@ -217,7 +219,7 @@ private def answer(context : HTTP::Server::Context) : Nil
     response.headers["Connection"] = "close"
     response.headers["X-Upper"] = "Kept"
   when "/upgrade" then response.upgrade { }
-  when "/address" then response.print("#{context.remote_address.class} #{context.local_address.class}")
+  when "/address" then response.print("#{context.remote_address.class} #{context.local_address.class} #{request.@remote_address == context.remote_address}")
   else                 response.print("hello")
   end
 end
