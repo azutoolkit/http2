@@ -20,7 +20,7 @@ describe HTTP2::Connection do
       peer = Peer.new
       settings, window = peer.output
       settings.name.should eq("SETTINGS")
-      settings.payload.hexstring.should eq("000300000064000400040000000600004000")
+      settings.payload.hexstring.should eq("000300000064000400040000000600004000000900000001")
       {window.name, window.stream_id, window.number}.should eq({"WINDOW_UPDATE", 0, 1_048_576 - 65_535})
     end
 
@@ -53,13 +53,14 @@ describe HTTP2::Connection do
     end
 
     it "has a body, given back to the windows as it is read" do
-      peer = Peer.ready(stream_window_size: 100)
+      peer = Peer.ready(stream_window_size: 100, connection_window_size: 65_535)
       stream = peer.request!(1, Peer::POST, end_stream: false)
       peer.connection.read(stream, Bytes.new(10)).should be_nil
       peer.data(1, "a" * 60)
       peer.said.should be_empty
       read_all(peer, stream).should eq("a" * 60)
-      peer.said.should eq(["WINDOW_UPDATE 1 +60"])
+      # as much again, and twice the window for a handler that keeps up
+      peer.said.should eq(["WINDOW_UPDATE 1 +160"])
       peer.data(1, "b", end_stream: true)
       read_all(peer, stream).should eq("b")
       peer.connection.read(stream, Bytes.new(10)).should eq(0)
@@ -330,6 +331,24 @@ describe HTTP2::Connection do
       end
     end
 
+    it "lets an upload use most of the connection's window, while its handler keeps up" do
+      peer = Peer.ready(stream_window_size: 10_000, connection_window_size: 80_000)
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      window = most = 10_000
+      10.times do
+        peer.data(1, "a" * 5_000)
+        window -= 5_000
+        read_all(peer, stream)
+        peer.output.each { |frame| window += frame.number if frame.stream_id == 1 }
+        most = Math.max(most, window)
+      end
+      most.should eq(60_000)
+      # one that does not read gets no more than it had
+      peer.request!(3, Peer::POST, end_stream: false)
+      peer.data(3, "a" * 10_000)
+      peer.said.should be_empty
+    end
+
     it "takes turns between streams" do
       peer = Peer.ready
       streams = [peer.request!(1), peer.request!(3), peer.request!(5)]
@@ -368,6 +387,59 @@ describe HTTP2::Connection do
       frames.map(&.name).uniq!.should eq(["HEADERS", "CONTINUATION"])
       frames.all? { |frame| frame.payload.size <= 16_384 }.should be_true
       frames.last.flags.should eq(Flag::END_HEADERS)
+    end
+  end
+
+  describe "priorities" do
+    it "send the most urgent response first" do
+      peer = Peer.ready
+      {nil, "u=5", "u=0", "u=1"}.each_with_index do |priority, i|
+        fields = Peer::GET
+        fields += [{"priority", priority}] if priority
+        stream = peer.request!(1 + 2 * i, fields)
+        peer.respond(stream)
+        peer.connection.write(stream, Bytes.new(10))
+        peer.connection.finish(stream)
+      end
+      peer.said.select(&.starts_with?("DATA")).should eq(["DATA 5 10 END", "DATA 7 10 END", "DATA 1 10 END", "DATA 3 10 END"])
+    end
+
+    it "send whole what is of no use in parts, and share between the others" do
+      {"u=2" => [1, 1, 3, 3], "u=2, i" => [1, 3, 1, 3]}.each do |priority, order|
+        peer = Peer.ready
+        {1, 3}.each do |id|
+          stream = peer.request!(id, Peer::GET + [{"priority", priority}])
+          peer.respond(stream)
+          peer.connection.write(stream, Bytes.new(20_000))
+          peer.connection.finish(stream)
+        end
+        peer.output.select(&.name.==("DATA")).map(&.stream_id).should eq(order)
+      end
+    end
+
+    it "change with PRIORITY_UPDATE, which may come before the request" do
+      peer = Peer.ready
+      peer.priority_update(5, "u=0")
+      {1, 3, 5}.each do |id|
+        stream = peer.request!(id, Peer::GET + [{"priority", "u=4"}])
+        peer.respond(stream)
+        peer.connection.write(stream, Bytes.new(10))
+      end
+      peer.priority_update(3, "u=1")
+      peer.said.select(&.starts_with?("DATA")).should eq(["DATA 5 10", "DATA 3 10", "DATA 1 10"])
+      # of a stream that is gone
+      peer.reset(1)
+      peer.priority_update(1, "u=1")
+      peer.said.should be_empty
+    end
+
+    it "come in frames that are checked, and not without end" do
+      expect_connection_error(Code::PROTOCOL_ERROR) { Peer.ready.priority_update(2, "u=1") }
+      expect_connection_error(Code::PROTOCOL_ERROR) { Peer.ready.priority_update(0, "u=1") }
+      expect_connection_error(Code::PROTOCOL_ERROR) { Peer.ready.priority_update(1, "u=1", on: 1) }
+      expect_connection_error(Code::FRAME_SIZE_ERROR) { Peer.ready.send(Type::PRIORITY_UPDATE, payload: Bytes.new(3)) }
+      peer = Peer.ready(control_burst: 10, control_rate: 0)
+      expect_connection_error(Code::ENHANCE_YOUR_CALM) { 11.times { |i| peer.priority_update(1 + 2 * i, "u=1") } }
     end
   end
 

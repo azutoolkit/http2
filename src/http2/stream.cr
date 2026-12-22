@@ -2,6 +2,7 @@ require "./byte_queue"
 require "./error"
 require "./flow"
 require "./message"
+require "./priority"
 
 module HTTP2
   # One request and its response, as the connection sees them. The
@@ -49,6 +50,9 @@ module HTTP2
     # can't tell: the body may have come, whole, before the handler asks.
     property? body = false
 
+    # When its response is sent, among others.
+    property priority = Priority.new
+
     # What came and was not read, and what the client may still send.
     getter received = ByteQueue.new
     getter receive_window : Flow::ReceiveWindow
@@ -58,6 +62,13 @@ module HTTP2
     # What the response has and the client did not get.
     getter outgoing = ByteQueue.new
     getter send_window : Flow::SendWindow
+    # Whether the handler found nothing to read since its window last grew.
+    property? waited = false
+    # Bytes of the response sent, and what `Connection#progress` saw last of
+    # them and of the connection's.
+    property sent = 0_u64
+    property sent_seen = 0_u64
+    property data_sent_seen = 0_u64
     # The response ends after `outgoing`.
     property? ending = false
     # In the connection's queue of streams with something to send.

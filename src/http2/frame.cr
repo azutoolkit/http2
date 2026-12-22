@@ -13,16 +13,17 @@ module HTTP2
     DEFAULT_MAX_SIZE = 16_384
 
     module Type
-      DATA          = 0x0_u8
-      HEADERS       = 0x1_u8
-      PRIORITY      = 0x2_u8
-      RST_STREAM    = 0x3_u8
-      SETTINGS      = 0x4_u8
-      PUSH_PROMISE  = 0x5_u8
-      PING          = 0x6_u8
-      GOAWAY        = 0x7_u8
-      WINDOW_UPDATE = 0x8_u8
-      CONTINUATION  = 0x9_u8
+      DATA            =  0x0_u8
+      HEADERS         =  0x1_u8
+      PRIORITY        =  0x2_u8
+      RST_STREAM      =  0x3_u8
+      SETTINGS        =  0x4_u8
+      PUSH_PROMISE    =  0x5_u8
+      PING            =  0x6_u8
+      GOAWAY          =  0x7_u8
+      WINDOW_UPDATE   =  0x8_u8
+      CONTINUATION    =  0x9_u8
+      PRIORITY_UPDATE = 0x10_u8
     end
 
     module Flag
@@ -85,6 +86,15 @@ module HTTP2
         Frame.on_stream(header)
         raise StreamError.new(header.stream_id, ErrorCode::FRAME_SIZE_ERROR, "PRIORITY frame of #{payload.size} bytes") unless payload.size == 5
         new(Frame.uint31(payload))
+      end
+    end
+
+    # What a client wants of a response now (RFC 9218, section 7.1).
+    record PriorityUpdate, stream_id : UInt32, value : String do
+      def self.parse(header : Header, payload : Bytes) : PriorityUpdate
+        Frame.on_connection(header)
+        raise ConnectionError.new(ErrorCode::FRAME_SIZE_ERROR, "PRIORITY_UPDATE frame of #{payload.size} bytes") if payload.size < 4
+        new(Frame.uint31(payload), String.new(payload + 4))
       end
     end
 

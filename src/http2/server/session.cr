@@ -1,5 +1,6 @@
 require "http/server/context"
 require "log"
+require "../pace"
 require "./body"
 require "./request"
 require "./response"
@@ -190,10 +191,10 @@ module HTTP2
         head = stream.request
         if stream.body?
           expects_continue = head.headers["Expect"]?.try(&.compare("100-continue", case_insensitive: true)) == 0
-          body = Body.new(@connection, stream, @config.stall_timeout, expects_continue)
+          body = Body.new(@connection, stream, pace, expects_continue)
         end
         request = Request.new(head, body, @remote_address, @local_address)
-        response = Response.new(@connection, stream, body, @config.stall_timeout)
+        response = Response.new(@connection, stream, body, pace)
         context = HTTP::Server::Context.new(request, response, remote_address: @remote_address, local_address: @local_address)
         Log.with_context { call(context, response, stream) }
         response.wait
@@ -205,6 +206,10 @@ module HTTP2
         @connection.cancel(stream, ErrorCode::INTERNAL_ERROR)
       ensure
         dispatch_waiting
+      end
+
+      private def pace : Pace
+        Pace.new(@config.stall_timeout, @config.min_transfer_rate)
       end
 
       private def call(context : HTTP::Server::Context, response : Response, stream : Stream) : Nil
