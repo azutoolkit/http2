@@ -1,15 +1,22 @@
 require "openssl"
 require "socket"
+require "./tls"
 
 module HTTP2
   class Server
     # The socket of a connection, or whatever else it is made of.
     # :nodoc:
     class Transport
-      getter io : IO
+      @tls : Tls?
 
       def initialize(@io : IO)
         disable_delay
+      end
+
+      # From here on, two fibers may use the connection at once.
+      def take_over : Nil
+        io = @io
+        @tls = Tls.new?(io) if io.is_a?(OpenSSL::SSL::Socket)
       end
 
       # Many frames are small, and must not wait until the client has
@@ -58,11 +65,18 @@ module HTTP2
           left = deadline - Time.instant
           raise IO::TimeoutError.new("read timed out") unless left.positive?
           self.read_timeout = left
-          count = @io.read(slice)
+          count = (@tls || @io).read(slice)
           return false if count == 0
           slice += count
         end
         true
+      end
+
+      # Sends *slice*.
+      def write(slice : Bytes) : Nil
+        io = @tls || @io
+        io.write(slice)
+        io.flush
       end
 
       # Ends the wait of the fiber that reads.
@@ -82,6 +96,11 @@ module HTTP2
         stop_reading
       end
 
+      # Ends TLS, if there is any: the socket below is still open.
+      def finish : Nil
+        @tls.try(&.finish)
+      end
+
       # Says that nothing more will be sent, then throws away what the client
       # still sends, until it closes its side or *timeout* has passed. A socket
       # closed with data unread would be reset, and the client could lose the
@@ -89,8 +108,8 @@ module HTTP2
       def linger(timeout : Time::Span) : Nil
         return unless socket = self.socket
         deadline = Time.instant + timeout
-        io = @io
-        LibSSL.ssl_shutdown(io.@ssl) if io.is_a?(OpenSSL::SSL::Socket)
+        self.write_timeout = timeout
+        finish
         socket.flush
         socket.close_write
 

@@ -41,6 +41,9 @@ start() {
   url=$scheme://127.0.0.1:$(cat "$out")
 }
 
+# Waits, so that valgrind has written its files.
+stop() { kill "$pid"; wait "$pid" 2>/dev/null || true; }
+
 load() {
   h2load "$@" | grep -q ' 0 failed, 0 errored, 0 timeout' || { echo "h2load $* failed" >&2; exit 1; }
 }
@@ -72,7 +75,7 @@ count() {
   # shellcheck disable=SC2086
   load $options "$url$path"
   bytes=$((($(allocated) - before) / units))
-  kill "$pid"
+  stop
 
   file=$(mktemp -u -p "$work")
   start "$2" "$scheme" valgrind --tool=callgrind --callgrind-out-file="$file"
@@ -83,7 +86,7 @@ count() {
   load $options "$url$path"
   callgrind_control -d "$pid" >/dev/null 2>&1
   instructions=$(($(sed -n 's/^\(summary\|totals\): *//p' "$file".1 | head -n 1) / units))
-  kill "$pid"
+  stop
   printf '%-24s %-4s %12d instructions %9d bytes  per %s\n' "$name" "$2" "$instructions" "$bytes" "$unit"
 }
 
@@ -124,7 +127,7 @@ for case in "${timed[@]}"; do
       # shellcheck disable=SC2086
       load $options "$url$path"
       ms=$((($(date +%s%N) - time0) / 1000000)) used=$((($(ticks) - ticks0) * 10))
-      kill "$pid"
+      stop
       [ "$used" -lt "${cpu[$server]:-999999}" ] && cpu[$server]=$used
       [ "$ms" -lt "${wall[$server]:-999999}" ] && wall[$server]=$ms
     done
@@ -144,7 +147,7 @@ for scheme in http https; do
     [ "$scheme" = https ] && tls=tls
     # shellcheck disable=SC2086
     printf '%-30s %-4s %8d\n' "$scheme" "$server" "$("$work/idle" "${url##*:}" "$pid" 1000 $tls)"
-    kill "$pid"
+    stop
   done
 done
 fi

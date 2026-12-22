@@ -37,6 +37,7 @@ module HTTP2
 
       # Returns when the connection has ended. The socket is still open.
       def run : Nil
+        @transport.take_over
         @transport.write_timeout = @config.write_timeout
         @connection.start
         spawn write
@@ -47,13 +48,27 @@ module HTTP2
           @connection.fail(ex)
         rescue ex : IO::Error | OpenSSL::Error
           Log.debug(exception: ex) { "HTTP/2 connection lost" }
+        rescue ex
+          Log.error(exception: ex) { "Unhandled exception while reading from an HTTP/2 connection" }
+          @connection.close(ErrorCode::INTERNAL_ERROR)
         end
         @connection.close
-        @written.receive?
+        wait_for_writer
         @transport.linger(@config.linger_timeout)
       ensure
         @connection.close
         @done.close
+      end
+
+      # Once the connection has ended, a client may not take what is left of it
+      # as slowly as it likes.
+      private def wait_for_writer : Nil
+        select
+        when @written.receive?
+        when timeout(@config.write_timeout)
+          @transport.abort
+          @written.receive?
+        end
       end
 
       # Lets the client finish what it began, for *timeout* at most.
@@ -143,8 +158,7 @@ module HTTP2
           closed = @connection.closed?
           @connection.take(buffer, OUTPUT_SIZE)
           if buffer.size > 0
-            @transport.io.write(buffer.to_slice)
-            @transport.io.flush
+            @transport.write(buffer.to_slice)
             buffer.clear
           elsif closed
             break
@@ -156,10 +170,18 @@ module HTTP2
         end
       rescue ex : IO::Error | OpenSSL::Error
         Log.debug(exception: ex) { "HTTP/2 connection lost" }
-        @connection.close
-        @transport.abort
+        give_up
+      rescue ex
+        Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
+        give_up
       ensure
         @written.close
+      end
+
+      # Nothing can be sent any more: ends the fibers that wait for it.
+      private def give_up : Nil
+        @connection.close
+        @transport.abort
       end
 
       # -------------------------------------------------------- handling
