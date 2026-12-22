@@ -73,7 +73,7 @@ to the Internet.
 | `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
 | `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |
 | `read_timeout` | 30 s | the rest of a frame, or of a header section |
-| `write_timeout` | 30 s | one write to the socket |
+| `write_timeout` | 30 s | one write to the socket; also all that is left to send once a connection has ended |
 | `stall_timeout` | 30 s | a handler waiting for the client; a silent client with requests in flight is sent a PING |
 | `min_transfer_rate` | 1024 B/s | request bodies and responses slower than this end once their waits add up to `stall_timeout`; 0 turns it off |
 | `idle_timeout` | 60 s | a connection without requests, whatever else it sends |
@@ -96,6 +96,8 @@ to the Internet.
 * `crystal spec`: every example of RFC 7541, appendix C, in both directions; the rules of RFC 9113 frame by frame; the
   floods and time limits above; a server over real sockets, in cleartext and TLS; and a fuzzer (`FUZZ_SECONDS=60` for a
   longer run, `FUZZ_SEED` to repeat one).
+* A soak test: good, cancelled, stalled, slow, vanishing and misbehaving clients against a server on four threads that is
+  restarted under load; no fiber, file or memory may stay behind. `crystal run --release spec/support/soak.cr -- 60`
 * [h2spec](https://github.com/summerwind/h2spec) 2.6.0 in strict mode: 147 of 147 cases, in cleartext and over TLS.
   `script/h2spec` runs it.
 * Interoperates with curl and nghttp2 (`nghttp`, `h2load`) and with Python's `h2`.
@@ -104,6 +106,14 @@ to the Internet.
 
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
 tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and one for each request.
+
+Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
+`HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
+kernel does the encryption (`SSL_OP_ENABLE_KTLS`, off by default): keep the server on one thread then.
+
+Memory that is used over and over, for responses and for what is written, stays with its connection and is given up after
+a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations
+and takes the time, next to those of another revision.
 
 The defences and the scheduling owe ideas, not code, to four implementations worth reading: Rust's
 [http2](https://docs.rs/http2), [Netty](https://netty.io), [h2o](https://github.com/h2o/h2o) and Go's
