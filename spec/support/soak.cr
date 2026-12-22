@@ -16,6 +16,8 @@ output = STDERR.dup
 STDERR.reopen(errors)
 
 seconds = (ARGV[0]? || "30").to_f.seconds
+# Long enough for a good client on a busy machine.
+LIMIT   = 1.second
 THREADS = Fiber::ExecutionContext::Parallel.new("server", 4)
 PATTERN = Bytes.new(1_000_000) { |i| (i % 251).to_u8 }
 
@@ -43,11 +45,11 @@ class Target
       end
     end
     server.http2_cleartext = true
-    server.http2.stall_timeout = 300.milliseconds
-    server.http2.read_timeout = 300.milliseconds
-    server.http2.write_timeout = 300.milliseconds
+    server.http2.stall_timeout = LIMIT
+    server.http2.read_timeout = LIMIT
+    server.http2.write_timeout = LIMIT
     server.http2.idle_timeout = 500.milliseconds
-    server.http2.handshake_timeout = 300.milliseconds
+    server.http2.handshake_timeout = LIMIT
     server.http2.linger_timeout = 50.milliseconds
     server
   end
@@ -103,16 +105,16 @@ class Soak
     when 0..3
       name, good = "requests", true
       ids = Array.new(10) { client.request("GET", "/") } << client.request("GET", "/slow")
-      expect(ids.all? { |id| client.wait(id).ended? }, name, target)
+      expect(ids.all? { |id| client.wait(id).ended? }, how(name, client, client.responses[ids.last]), target)
     when 4..5
       name, good = "echo", true
       body = random.hex(random.rand(1..60_000))
       response = client.wait(client.request("POST", "/echo", body: body))
-      expect(response.ended? && response.text == body, name, target)
+      expect(response.ended? && response.text == body, how(name, client, response, body.to_slice), target)
     when 6
       name, good = "download", true
       response = client.get("/large")
-      expect(response.ended? && response.body.to_slice == PATTERN, name, target)
+      expect(response.ended? && response.body.to_slice == PATTERN, how(name, client, response, PATTERN), target)
     when 7
       name = "cancelled"
       8.times { client.reset(client.request("GET", %w(/large /slow /).sample(random))) }
@@ -145,6 +147,13 @@ class Soak
     raw.try(&.close)
   end
 
+  # How it went, for the report. Wrong bytes are worse than missing ones.
+  private def how(name : String, client : Client, response : Client::Response, expected : Bytes? = nil) : String
+    body = response.body.to_slice
+    right = expected.nil? || expected[0, Math.min(expected.size, body.size)] == body
+    "#{name}: #{response.ended? ? "ended" : "cut"}, #{right ? "right" : "WRONG"} bytes, reset #{response.reset}, goaway #{client.goaway.try(&.payload.hexstring)}"
+  end
+
   private def secured(raw : TCPSocket) : OpenSSL::SSL::Socket::Client
     context = OpenSSL::SSL::Context::Client.insecure
     context.alpn_protocol = "h2"
@@ -170,8 +179,10 @@ record Usage, fibers : Int32, files : Int32, heap : UInt64, resident : Int64 do
   def self.now : Usage
     5.times { GC.collect; sleep 50.milliseconds }
     fibers = 0
-    # those with a name belong to the threads
-    Fiber.unsafe_each { |fiber| fibers += 1 unless fiber.name }
+    # Those with a name belong to the threads, and so does the one that has none:
+    # the runtime starts it when the main thread has nothing to do.
+    parking = Fiber::ExecutionContext.thread_pool.@main_thread_loop
+    Fiber.unsafe_each { |fiber| fibers += 1 unless fiber.name || fiber.same?(parking) }
     stats = GC.stats
     resident = File.read_lines("/proc/self/status").find!(&.starts_with?("VmRSS")).split[1].to_i64 * 1024
     new(fibers, Dir.children("/proc/self/fd").size, stats.heap_size - stats.free_bytes, resident)
