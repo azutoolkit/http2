@@ -1,5 +1,7 @@
 # http2
 
+[![CI](https://github.com/azutoolkit/http2/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/azutoolkit/http2/actions/workflows/ci.yml)
+
 An HTTP/2 server (RFC 9113) and HPACK (RFC 7541) for Crystal, written on the standard library alone.
 
 ## Requirements
@@ -89,6 +91,10 @@ tested without a network. `HTTP2::Server` gives it one fiber that reads, one tha
 The defences and the scheduling owe ideas, not code, to three implementations worth reading: Rust's
 [http2](https://docs.rs/http2), [Netty](https://netty.io) and [h2o](https://github.com/h2o/h2o).
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
+
 ## License
 
-MIT
+MIT, see [LICENSE](LICENSE)
