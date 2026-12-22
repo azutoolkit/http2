@@ -43,10 +43,18 @@ module HTTP2
       end
     end
 
+    # A request with one of these came through a proxy, whose connection may
+    # carry several clients: none may have its responses sent before the others'
+    # (RFC 9218, section 13.1).
+    FORWARDED = {"Via", "Forwarded", "X-Forwarded-For"}
+
     @streams = {} of UInt32 => Stream
     @idle_since : Time::Instant = Time.instant
-    # Streams with something to send that their own window allows, by urgency.
-    @ready = Array(Deque(Stream)).new(Priority::LEVELS) { Deque(Stream).new }
+    # Streams with something to send that their own window allows. Two queues for
+    # each urgency: those that share, then those sent whole.
+    @ready = Array(Deque(Stream)).new(Priority::LEVELS * 2) { Deque(Stream).new }
+    # Which of the two comes next, as they take turns.
+    @whole_next = true
     # Priorities that came before the requests they are about.
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
@@ -263,7 +271,9 @@ module HTTP2
       # a frame is newer than the header, if it came
       early = @early_priorities.delete(id)
       @early_priorities.reject! { |other, _| other < id } unless @early_priorities.empty?
-      stream.priority = early || Priority.parse(request.headers["Priority"]?)
+      if (value = request.headers["Priority"]?) || early
+        stream.priority = early || Priority.parse(value) unless forwarded?(request)
+      end
       stream.body = !end_stream
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
@@ -427,13 +437,18 @@ module HTTP2
 
       priority = Priority.parse(frame.value)
       if stream = @streams[id]?
+        return if forwarded?(stream.request)
         queued = stream.queued?
-        @ready[stream.priority.urgency].delete(stream) if queued
+        ready(stream.priority).delete(stream) if queued
         stream.priority = priority
-        @ready[priority.urgency].push(stream) if queued
+        ready(priority).push(stream) if queued
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
+    end
+
+    private def forwarded?(request : Message::Request) : Bool
+      FORWARDED.any? { |name| request.headers.has_key?(name) }
     end
 
     # A frame for a stream that is not open. Those a client may send before it
@@ -474,8 +489,8 @@ module HTTP2
     # --------------------------------------------------------- to the client
 
     # Writes to *io* what can be sent now, about *room* bytes at most: the most
-    # urgent streams first. Those as urgent take turns, a frame each, but for
-    # the ones their client wants whole.
+    # urgent streams first. Of those as urgent, the ones their client wants whole
+    # get every other frame, one stream after the other, and the rest take turns.
     def take(io : IO::Memory, room : Int32) : Nil
       @mutex.synchronize do
         loop do
@@ -495,7 +510,21 @@ module HTTP2
 
     # Writes one DATA frame. False when none can be sent.
     private def take_data(io : IO::Memory) : Bool
-      @ready.any? { |queue| take_data(io, queue) }
+      Priority::LEVELS.times do |urgency|
+        return true if take_data(io, urgency, @whole_next) || take_data(io, urgency, !@whole_next)
+      end
+      false
+    end
+
+    private def take_data(io : IO::Memory, urgency : Int32, whole : Bool) : Bool
+      queue = @ready.unsafe_fetch(urgency * 2 + (whole ? 1 : 0))
+      return false if queue.empty? || !take_data(io, queue)
+      @whole_next = !whole
+      true
+    end
+
+    private def ready(priority : Priority) : Deque(Stream)
+      @ready[priority.urgency * 2 + (priority.whole? ? 1 : 0)]
     end
 
     private def take_data(io : IO::Memory, queue : Deque(Stream)) : Bool
@@ -540,7 +569,7 @@ module HTTP2
         return unless stream.send_window.available > 0
       end
       stream.queued = true
-      queue = @ready[stream.priority.urgency]
+      queue = ready(stream.priority)
       first ? queue.unshift(stream) : queue.push(stream)
       wake
     end
@@ -741,7 +770,7 @@ module HTTP2
     private def remove(stream : Stream, failure : String?) : Nil
       @streams.delete(stream.id)
       @idle_since = Time.instant if @streams.empty?
-      @ready[stream.priority.urgency].delete(stream) if stream.queued?
+      ready(stream.priority).delete(stream) if stream.queued?
       stream.queued = false
       stream.state = Stream::State::Closed
       stream.failure = failure
