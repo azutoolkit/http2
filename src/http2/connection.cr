@@ -252,6 +252,7 @@ module HTTP2
 
       stream = Stream.new(id, Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size))
       stream.request = request
+      stream.body = !end_stream
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
       @last_served = id
@@ -568,11 +569,6 @@ module HTTP2
           0
         end
       end
-    end
-
-    # Whether the client waits for more than the head of its request.
-    def receiving?(stream : Stream) : Bool
-      @mutex.synchronize { stream.state.receiving? }
     end
 
     # Cuts a response short.

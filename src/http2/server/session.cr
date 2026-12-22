@@ -188,7 +188,7 @@ module HTTP2
 
       private def handle(stream : Stream) : Nil
         head = stream.request
-        if @connection.receiving?(stream) || !head.content_length.in?(nil, 0)
+        if stream.body?
           expects_continue = head.headers["Expect"]?.try(&.compare("100-continue", case_insensitive: true)) == 0
           body = Body.new(@connection, stream, @config.stall_timeout, expects_continue)
         end

@@ -45,6 +45,9 @@ module HTTP2
     getter id : UInt32
     property state : State = State::Open
     property! request : Message::Request
+    # Whether the header section left the stream open for a body. The state
+    # can't tell: the body may have come, whole, before the handler asks.
+    property? body = false
 
     # What came and was not read, and what the client may still send.
     getter received = ByteQueue.new

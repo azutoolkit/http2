@@ -57,6 +57,19 @@ describe HTTP2::Server do
       end
     end
 
+    it "gives the handler a body that came, whole, before the handler ran" do
+      with_server do |address|
+        client = connect(address)
+        client.get("/")
+        both = IO::Memory.new
+        fields = [{":method", "POST"}, {":scheme", "http"}, {":authority", "example.com"}, {":path", "/echo"}]
+        HTTP2::Frame.write_headers(both, 3, HTTP2::HPACK::Encoder.new.encode(fields), false, 16_384)
+        HTTP2::Frame.write(both, Type::DATA, Flag::END_STREAM, 3, "all at once".to_slice)
+        client.io.write(both.to_slice)
+        client.wait(3).text.should eq("all at once")
+      end
+    end
+
     it "run at the same time on one connection" do
       gate = Channel(Nil).new
       handler = HTTP::Handler::HandlerProc.new do |context|
