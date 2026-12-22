@@ -1,0 +1,166 @@
+require "http/server/response"
+
+module HTTP2
+  class Server
+    # The standard library's response, sent on a stream.
+    class Response < HTTP::Server::Response
+      @stream_output : Output
+
+      # :nodoc:
+      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @timeout : Time::Span)
+        @stream_output = uninitialized Output
+        super(IO::Memory.new(0), "HTTP/2.0")
+        @output = @stream_output = Output.new(self)
+      end
+
+      # A stream can't be taken over: HTTP/2 has no `Upgrade`.
+      def upgrade(&block : IO ->) : Nil
+        # the block must stay a captured one, as in the method this overrides
+        _ = block
+        raise NotImplementedError.new("HTTP/2 streams can't be upgraded")
+      end
+
+      # Forgets what was set and buffered, as long as nothing was sent.
+      def reset : Nil
+        raise IO::Error.new("Headers already sent") if started?
+        @headers.clear
+        @cookies = nil
+        @status = :ok
+        @status_message = nil
+        @output = @stream_output
+        @stream_output.reset
+      end
+
+      # :nodoc:
+      def started? : Bool
+        @wrote_headers
+      end
+
+      # Cuts the response short, or answers with an error if nothing was sent.
+      # :nodoc:
+      def abort : Nil
+        if started? || closed?
+          @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
+        else
+          respond_with_status(:internal_server_error)
+        end
+      end
+
+      # Waits until the client was sent everything.
+      # :nodoc:
+      def wait : Nil
+        until @connection.answered?(@stream)
+          @stream.wait_writable(@timeout)
+        end
+      end
+
+      # HEAD, 204 and 304 have none, whatever the handler writes.
+      protected def body? : Bool
+        !(@stream.request.method == "HEAD" || status.no_content? || status.not_modified? || status.informational?)
+      end
+
+      # :nodoc:
+      def write_headers : Nil
+        send_headers(end_stream: false)
+      end
+
+      protected def send_headers(end_stream : Bool) : Nil
+        raise IO::Error.new("#{status.code} is not a final status") if status.informational?
+        cookies.add_response_headers(headers) if has_cookies?
+        @body.try(&.answered)
+        @wrote_headers = true
+        @connection.respond(@stream, Message.response(status, headers), end_stream)
+      end
+
+      protected def send_data(slice : Bytes) : Nil
+        until slice.empty?
+          count = @connection.write(@stream, slice)
+          slice += count
+          @stream.wait_writable(@timeout) if count == 0
+        end
+      end
+
+      protected def send_end(size : Int64) : Nil
+        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+          # the client must not take it for a whole response
+          @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
+          raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
+        end
+        @connection.finish(@stream)
+      end
+
+      # :nodoc:
+      class Output < IO
+        include IO::Buffered
+
+        getter? closed = false
+        # Bytes of the body sent.
+        @size = 0_i64
+
+        def initialize(@response : Response)
+        end
+
+        def reset : Nil
+          @out_count = 0
+        end
+
+        def close : Nil
+          return if closed?
+          begin
+            @response.started? ? super : close_unstarted
+          rescue ex : IO::Error
+            raise HTTP::Server::ClientError.new("Error while ending the response", ex)
+          ensure
+            @closed = true
+          end
+        end
+
+        # The whole response is here: its length is known.
+        private def close_unstarted : Nil
+          status = @response.status
+          unless status.no_content? || status.not_modified? || @response.headers.has_key?("Content-Length")
+            @response.content_length = @out_count
+          end
+          @out_count = 0 unless @response.body?
+
+          if @out_count > 0
+            flush
+            @response.send_end(@size)
+          elsif !@response.body? || @response.headers["Content-Length"] == "0"
+            @response.send_headers(end_stream: true)
+          else
+            # the handler gave the length of a body it did not write
+            @response.send_end(0)
+          end
+        end
+
+        private def unbuffered_read(slice : Bytes) : NoReturn
+          raise IO::Error.new("Can't read from HTTP2::Server::Response")
+        end
+
+        private def unbuffered_write(slice : Bytes) : Nil
+          return if slice.empty?
+          @response.send_headers(end_stream: false) unless @response.started?
+          return unless @response.body?
+          @response.send_data(slice)
+          @size += slice.size
+        rescue ex : IO::Error
+          @closed = true
+          raise HTTP::Server::ClientError.new("Error while writing data to the client", ex)
+        end
+
+        # What was written is sent as soon as the client allows it.
+        private def unbuffered_flush : Nil
+        end
+
+        private def unbuffered_rewind : Nil
+          raise IO::Error.new("Can't rewind HTTP2::Server::Response")
+        end
+
+        private def unbuffered_close : Nil
+          @response.send_end(@size)
+        end
+      end
+    end
+  end
+end
