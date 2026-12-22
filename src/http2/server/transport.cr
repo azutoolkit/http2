@@ -2,15 +2,26 @@ require "openssl"
 require "socket"
 require "./tls"
 
+{% if flag?(:linux) %}
+  lib LibC
+    HTTP2_TCP_NOTSENT_LOWAT = 25
+  end
+{% end %}
+
 module HTTP2
   class Server
     # The socket of a connection, or whatever else it is made of.
     # :nodoc:
     class Transport
+      # How much the system takes that it can't send yet. What it has is out of
+      # reach: a more urgent response waits until all of it was sent.
+      UNSENT_SIZE = 131_072
+
       @tls : Tls?
 
       def initialize(@io : IO)
         disable_delay
+        limit_unsent
       end
 
       # From here on, two fibers may use the connection at once.
@@ -27,6 +38,16 @@ module HTTP2
         socket.as?(TCPSocket).try(&.tcp_nodelay=(true))
       rescue IO::Error
         # the client is gone already
+      end
+
+      # Only makes a difference to how soon urgent responses arrive: if the
+      # system can't, the rest works all the same.
+      private def limit_unsent : Nil
+        {% if flag?(:linux) %}
+          return unless socket = self.socket.as?(TCPSocket)
+          size = LibC::Int.new(UNSENT_SIZE)
+          LibC.setsockopt(socket.fd, LibC::IPPROTO_TCP, LibC::HTTP2_TCP_NOTSENT_LOWAT, pointerof(size).as(Void*), sizeof(LibC::Int))
+        {% end %}
       end
 
       # The socket below TLS.

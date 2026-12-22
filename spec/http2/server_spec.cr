@@ -70,6 +70,26 @@ describe HTTP2::Server do
       end
     end
 
+    {% if flag?(:linux) %}
+      it "come soon when they are urgent, whatever was written before" do
+        handler = HTTP::Handler::HandlerProc.new do |context|
+          size = context.request.path == "/large" ? 8_000_000 : 10
+          context.response.write(Bytes.new(size))
+        end
+        with_server(handler: handler) do |address|
+          client = connect(address, [{4_u16, 10_000_000_u32}])
+          client.window_update(0, 10_000_000)
+          client.reading = false
+          large = client.request("GET", "/large", {"priority" => "i"})
+          # as much is on its way as the system takes
+          sleep 100.milliseconds
+          before = client.responses[large].body
+          client.wait(client.request("GET", "/", {"priority" => "u=0"})).ended?.should be_true
+          before.size.should be < 1_000_000
+        end
+      end
+    {% end %}
+
     it "run at the same time on one connection" do
       gate = Channel(Nil).new
       handler = HTTP::Handler::HandlerProc.new do |context|
