@@ -1,10 +1,12 @@
 module HTTP2
-  # Bytes on their way through: written at one end, read at the other. Holds no
-  # memory while it is empty.
+  # Bytes on their way through: written at one end, read at the other. Keeps its
+  # memory until `clear`, as what is sent in parts would ask for it again and
+  # again.
   # :nodoc:
   class ByteQueue
     getter size = 0
 
+    # Used in a circle: what does not fit at its end goes on at its beginning.
     @buffer = Bytes.empty
     @start = 0
 
@@ -14,27 +16,39 @@ module HTTP2
 
     def write(bytes : Bytes) : Nil
       return if bytes.empty?
-      make_room(bytes.size)
-      bytes.copy_to(@buffer + (@start + @size))
+      grow(@size + bytes.size) if @size + bytes.size > @buffer.size
+      position = @start + @size
+      position -= @buffer.size if position >= @buffer.size
+      first = Math.min(bytes.size, @buffer.size - position)
+      bytes[0, first].copy_to(@buffer + position)
+      (bytes + first).copy_to(@buffer)
       @size += bytes.size
     end
 
     def read(slice : Bytes) : Int32
-      count = Math.min(slice.size, @size)
-      peek(count).copy_to(slice)
-      skip(count)
+      count = 0
+      until slice.empty? || empty?
+        bytes = peek(slice.size)
+        bytes.copy_to(slice)
+        slice += bytes.size
+        count += bytes.size
+        skip(bytes.size)
+      end
       count
     end
 
-    # The first *count* bytes, valid until the next call.
-    def peek(count : Int32) : Bytes
-      @buffer[@start, count]
+    # The first bytes, *limit* at most, valid until the next call. There may be
+    # more after them.
+    def peek(limit : Int32) : Bytes
+      @buffer[@start, Math.min(Math.min(limit, @size), @buffer.size - @start)]
     end
 
     def skip(count : Int32) : Nil
       @size -= count
       @start += count
-      clear if @size == 0
+      @start -= @buffer.size if @start >= @buffer.size
+      # what comes next is in one piece
+      @start = 0 if @size == 0
     end
 
     def clear : Nil
@@ -43,14 +57,14 @@ module HTTP2
       @size = 0
     end
 
-    private def make_room(count : Int32) : Nil
-      return if @start + @size + count <= @buffer.size
-
-      needed = @size + count
-      # moving is worth it when it frees half of the buffer
-      target = needed <= @buffer.size // 2 ? @buffer : Bytes.new(Math.max(needed, @buffer.size * 2))
-      @buffer[@start, @size].move_to(target)
-      @buffer = target
+    private def grow(needed : Int32) : Nil
+      size = Math.max(needed, @buffer.size * 2)
+      # not set to zero: no more is read from it than was written
+      buffer = Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
+      first = peek(@size)
+      first.copy_to(buffer)
+      @buffer[0, @size - first.size].copy_to(buffer + first.size)
+      @buffer = buffer
       @start = 0
     end
   end

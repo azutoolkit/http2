@@ -530,7 +530,7 @@ module HTTP2
     private def take_data(io : IO::Memory, queue : Deque(Stream)) : Bool
       queue.size.times do
         stream = queue.shift
-        size = Math.min(stream.outgoing.size, Frame::DEFAULT_MAX_SIZE).to_i64
+        size = stream.outgoing.peek(Frame::DEFAULT_MAX_SIZE).size.to_i64
         size = Math.min(size, Math.min(stream.send_window.available, @send_window.available))
         if size <= 0 && !stream.outgoing.empty?
           # waits for the connection's window here, for its own outside
@@ -719,6 +719,11 @@ module HTTP2
       end
     end
 
+    # Has the fiber that writes look for something to `take`.
+    def wake : Nil
+      signal(@output)
+    end
+
     private def sending(&)
       @mutex.synchronize do
         begin
@@ -727,10 +732,6 @@ module HTTP2
           wake
         end
       end
-    end
-
-    private def wake : Nil
-      signal(@output)
     end
 
     private def signal(channel : Channel(Nil)) : Nil

@@ -17,6 +17,8 @@ module HTTP2
       def take_over : Nil
         io = @io
         @tls = Tls.new?(io) if io.is_a?(OpenSSL::SSL::Socket)
+        # what is written comes in large pieces already
+        io.sync = true if io.is_a?(IO::Buffered)
       end
 
       # Many frames are small, and must not wait until the client has
@@ -77,6 +79,11 @@ module HTTP2
         io = @tls || @io
         io.write(slice)
         io.flush
+      end
+
+      # Gives up memory that is only there to be used again.
+      def rest : Nil
+        @tls.try(&.rest)
       end
 
       # Ends the wait of the fiber that reads.

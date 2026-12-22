@@ -24,6 +24,7 @@ fi
 crystal build --release benchmark/server.cr -o "$work/new" &
 crystal build benchmark/idle.cr -o "$work/idle"
 wait
+for server in "${servers[@]}"; do [ -x "$work/$server" ]; done
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
   -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
 head -c 10000000 /dev/zero >"$work/10mb"

@@ -144,6 +144,14 @@ module HTTP2
         end
       end
 
+      # Gives up the memory it keeps to use again. For the fiber that writes.
+      def rest : Nil
+        @mutex.synchronize do
+          @outgoing = IO::Memory.new if @outgoing.size == 0
+          @spare = IO::Memory.new
+        end
+      end
+
       # Tells the client that nothing more comes, and lets go of the socket:
       # closing it does not wait for an answer.
       def finish : Nil
