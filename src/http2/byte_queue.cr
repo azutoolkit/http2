@@ -10,6 +10,11 @@ module HTTP2
     @buffer = Bytes.empty
     @start = 0
 
+    # The memory one takes that has to hold *size* bytes.
+    def self.capacity_for(size : Int32) : Int32
+      Math.pw2ceil(size)
+    end
+
     # The memory it holds.
     def capacity : Int32
       @buffer.size
@@ -68,7 +73,7 @@ module HTTP2
     end
 
     private def grow(needed : Int32) : Nil
-      size = Math.pw2ceil(needed)
+      size = ByteQueue.capacity_for(needed)
       # not set to zero: no more is read from it than was written
       buffer = Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
       first = peek(@size)

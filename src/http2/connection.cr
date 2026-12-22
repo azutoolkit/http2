@@ -63,6 +63,8 @@ module HTTP2
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
     @data_sent = 0_u64
+    # The memory of what waits to be sent, of all streams.
+    @outgoing_memory = 0
     # Frames to send before any DATA, in order.
     @control = IO::Memory.new
     # Answers in `@control`.
@@ -593,12 +595,31 @@ module HTTP2
     def write(stream : Stream, slice : Bytes) : Int32
       @mutex.synchronize do
         check_open(stream)
-        count = Math.min(slice.size, @config.send_buffer_size - stream.outgoing.size)
+        count = Math.min(slice.size, room_for(stream, slice.size) - stream.outgoing.size)
         return 0 if count <= 0
-        stream.outgoing.write(slice[0, count])
+        account(stream) { stream.outgoing.write(slice[0, count]) }
         enqueue(stream)
         count
       end
+    end
+
+    # How much of a response may wait to be sent when there are *more* bytes of
+    # it. A frame always may: a stream never waits for another one to make room.
+    private def room_for(stream : Stream, more : Int32) : Int32
+      queue = stream.outgoing
+      room = Math.min(queue.size.to_i64 + more, @config.send_buffer_size).to_i
+      return room if room <= queue.capacity || room <= Frame::DEFAULT_MAX_SIZE
+
+      growth = ByteQueue.capacity_for(room) - queue.capacity
+      return room if @outgoing_memory + growth <= @config.connection_send_buffer_size
+      Math.min(room, Math.max(queue.capacity, Frame::DEFAULT_MAX_SIZE))
+    end
+
+    # Yields to what may change the memory of a stream's response.
+    private def account(stream : Stream, &) : Nil
+      before = stream.outgoing.capacity
+      yield
+      @outgoing_memory += stream.outgoing.capacity - before
     end
 
     # Ends the response after what was written.
@@ -730,7 +751,7 @@ module HTTP2
       @mutex.synchronize do
         @streams.each_value do |stream|
           stream.received.trim
-          stream.outgoing.trim
+          account(stream) { stream.outgoing.trim }
         end
       end
       wake
@@ -793,7 +814,7 @@ module HTTP2
       stream.failure = failure
       unread = stream.received.size
       stream.received.clear
-      stream.outgoing.clear
+      account(stream) { stream.outgoing.clear }
       reclaim(unread)
       stream.notify_readable
       stream.notify_writable

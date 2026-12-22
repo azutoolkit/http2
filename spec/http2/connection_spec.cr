@@ -669,4 +669,52 @@ describe HTTP2::Connection do
     peer.connection.rest
     streams.sum(&.received.capacity).should eq(0)
   end
+
+  describe "with many responses waiting" do
+    it "keeps little memory for them, and sends every one whole" do
+      peer = Peer.ready
+      streams = Array.new(100) { |i| peer.request!(2 * i + 1).tap { |stream| peer.respond(stream) } }
+      left = streams.to_h { |stream| {stream, 200_000} }
+      chunk = Bytes.new(65_536)
+      write = -> do
+        left.each do |stream, size|
+          while size > 0 && (count = peer.connection.write(stream, chunk[0, Math.min(size, chunk.size)])) > 0
+            size -= count
+          end
+          peer.connection.finish(stream) if size == 0 && !stream.ending?
+          left[stream] = size
+        end
+      end
+
+      write.call
+      streams.min_of(&.outgoing.size).should eq(16_384)
+      held = [] of Int32
+      sent = Hash(UInt32, Int32).new(0)
+      400.times do |i|
+        streams.each { |stream| peer.window_update(stream.id, 200_000) } if i == 0
+        peer.window_update(0, 60_000)
+        peer.output.each { |frame| sent[frame.stream_id] += frame.payload.size if frame.name == "DATA" }
+        write.call
+        held << streams.sum(&.outgoing.capacity)
+      end
+      held.max.should be <= 524_288 + 100 * 16_384
+      sent.values.should eq(Array.new(100, 200_000))
+      peer.connection.@outgoing_memory.should eq(0)
+    end
+
+    it "gives back the memory of those that were cancelled" do
+      peer = Peer.ready
+      8.times do |i|
+        stream = peer.request!(2 * i + 1)
+        peer.respond(stream)
+        peer.connection.write(stream, Bytes.new(65_536)).should eq(65_536)
+      end
+      late = peer.request!(17)
+      peer.respond(late)
+      peer.connection.write(late, Bytes.new(65_536)).should eq(16_384)
+      peer.connection.write(late, Bytes.new(65_536)).should eq(0)
+      peer.reset(1)
+      peer.connection.write(late, Bytes.new(65_536)).should be > 0
+    end
+  end
 end

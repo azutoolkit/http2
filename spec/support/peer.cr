@@ -23,7 +23,7 @@ class Peer
 
   def initialize(**options)
     config = HTTP2::Server::Config.new
-    {% for name in %w(max_concurrent_streams max_header_list_size stream_window_size connection_window_size send_buffer_size
+    {% for name in %w(max_concurrent_streams max_header_list_size stream_window_size connection_window_size send_buffer_size connection_send_buffer_size
                      reset_burst reset_rate control_burst control_rate max_queued_replies) %}
       options[:{{name.id}}]?.try { |value| config.{{name.id}} = value.as(Int32) }
     {% end %}

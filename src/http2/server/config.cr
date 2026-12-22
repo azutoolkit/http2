@@ -22,6 +22,10 @@ module HTTP2
       # once there are more.
       property send_buffer_size : Int32 = 65_536
 
+      # Memory all responses of a connection may use for that. Once it is used
+      # up, each may still write one frame (16 KiB) ahead.
+      property connection_send_buffer_size : Int32 = 524_288
+
       # Time for the client's preface and its first SETTINGS frame. In an
       # `HTTP::Server`, also for the TLS handshake, whatever comes after it.
       property handshake_timeout : Time::Span = 10.seconds
