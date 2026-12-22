@@ -1,0 +1,555 @@
+require "../spec_helper"
+require "../support/peer"
+
+private alias Code = HTTP2::ErrorCode
+private alias Type = HTTP2::Frame::Type
+private alias Flag = HTTP2::Frame::Flag
+
+private def read_all(peer, stream) : String
+  io = IO::Memory.new
+  slice = Bytes.new(1000)
+  while (count = peer.connection.read(stream, slice)) && count > 0
+    io.write(slice[0, count])
+  end
+  io.to_s
+end
+
+describe HTTP2::Connection do
+  describe "the preface" do
+    it "begins with this server's settings" do
+      peer = Peer.new
+      settings, window = peer.output
+      settings.name.should eq("SETTINGS")
+      settings.payload.hexstring.should eq("000300000064000400040000000600004000")
+      {window.name, window.stream_id, window.number}.should eq({"WINDOW_UPDATE", 0, 1_048_576 - 65_535})
+    end
+
+    it "must begin with the client's settings" do
+      expect_connection_error(Code::PROTOCOL_ERROR, "first frame") { Peer.new.request(1) }
+      expect_connection_error(Code::PROTOCOL_ERROR, "first frame") { Peer.new.ping }
+      expect_connection_error(Code::PROTOCOL_ERROR, "first frame") { Peer.new.settings_ack }
+    end
+
+    it "acknowledges settings" do
+      peer = Peer.new
+      peer.output
+      peer.settings
+      peer.said.should eq(["SETTINGS ACK"])
+    end
+  end
+
+  describe "a request" do
+    it "is served and answered" do
+      peer = Peer.ready
+      stream = peer.request!(1)
+      stream.request.method.should eq("GET")
+      peer.respond(stream)
+      peer.connection.write(stream, "hello".to_slice).should eq(5)
+      peer.connection.finish(stream)
+      peer.connection.answered?(stream).should be_false
+      peer.said.should eq(["HEADERS 1", "DATA 1 5 END"])
+      peer.connection.answered?(stream).should be_true
+      peer.connection.idle_since.should_not be_nil
+    end
+
+    it "has a body, given back to the windows as it is read" do
+      peer = Peer.ready(stream_window_size: 100)
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.connection.read(stream, Bytes.new(10)).should be_nil
+      peer.data(1, "a" * 60)
+      peer.said.should be_empty
+      read_all(peer, stream).should eq("a" * 60)
+      peer.said.should eq(["WINDOW_UPDATE 1 +60"])
+      peer.data(1, "b", end_stream: true)
+      read_all(peer, stream).should eq("b")
+      peer.connection.read(stream, Bytes.new(10)).should eq(0)
+    end
+
+    it "takes trailers, and checks them" do
+      peer = Peer.ready
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.data(1, "a")
+      peer.request(1, [{"x-sum", "1"}]).should be_nil
+      read_all(peer, stream).should eq("a")
+      peer.said.should be_empty
+
+      peer.request!(3, Peer::POST, end_stream: false)
+      peer.request(3, [{":path", "/"}])
+      peer.request!(5, Peer::POST, end_stream: false)
+      peer.request(5, [{"x-sum", "1"}], end_stream: false)
+      peer.said.should eq(["RST_STREAM 3 PROTOCOL_ERROR", "RST_STREAM 5 PROTOCOL_ERROR"])
+    end
+
+    it "is refused when malformed, and the connection goes on" do
+      peer = Peer.ready
+      peer.request(1, Peer::GET + [{"X", "1"}]).should be_nil
+      peer.request(3, Peer::GET + [{"content-length", "1"}]).should be_nil
+      peer.said.should eq(["RST_STREAM 1 PROTOCOL_ERROR", "RST_STREAM 3 PROTOCOL_ERROR"])
+      peer.request!(5)
+    end
+
+    it "must have a body of its content-length" do
+      peer = Peer.ready
+      fields = Peer::POST + [{"content-length", "3"}]
+      long = peer.request!(1, fields, end_stream: false)
+      peer.data(1, "abcd")
+      peer.request!(3, fields, end_stream: false)
+      peer.data(3, "ab", end_stream: true)
+      peer.request!(5, fields, end_stream: false)
+      peer.request(5, [{"x-sum", "1"}])
+      peer.said.should eq([1, 3, 5].map { |id| "RST_STREAM #{id} PROTOCOL_ERROR" })
+      expect_raises(IO::Error, "body larger") { peer.connection.read(long, Bytes.new(1)) }
+      exact = peer.request!(7, fields, end_stream: false)
+      peer.data(7, "abc", end_stream: true)
+      read_all(peer, exact).should eq("abc")
+    end
+
+    it "is refused above the limit of streams, and may be sent again" do
+      peer = Peer.ready(max_concurrent_streams: 2)
+      first = peer.request!(1)
+      peer.request!(3)
+      peer.request(5).should be_nil
+      peer.said.should eq(["RST_STREAM 5 REFUSED_STREAM"])
+      peer.respond(first, end_stream: true)
+      peer.request!(7)
+    end
+
+    it "gets 431 when its header section is over the limit, and the next one is understood" do
+      peer = Peer.ready(max_header_list_size: 1000)
+      peer.request(1, Peer::GET + [{"x-large", "a" * 1000}]).should be_nil
+      frames = peer.output
+      frames.map(&.name).should eq(["HEADERS"])
+      peer.decoder.decode(frames[0].payload).fields.first.should eq({":status", "431"})
+      # with a body on its way: told to stop
+      peer.request(3, Peer::POST + [{"x-large", "b" * 1000}], end_stream: false).should be_nil
+      peer.said.should eq(["HEADERS 3 END", "RST_STREAM 3 NO_ERROR"])
+      peer.data(3, "ignored")
+      peer.request!(5, Peer::GET + [{"x-small", "a"}]).request.headers["X-Small"].should eq("a")
+    end
+
+    it "is told to stop when it is answered before its end" do
+      peer = Peer.ready
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.data(1, "abc")
+      peer.respond(stream, end_stream: true)
+      peer.said.should eq(["HEADERS 1 END", "RST_STREAM 1 NO_ERROR"])
+      peer.connection.answered?(stream).should be_true
+      # what is left of the body must not look like its end
+      expect_raises(IO::Error, "the response has ended") { peer.connection.read(stream, Bytes.new(1)) }
+      # sent before the client knew
+      peer.data(1, "def", end_stream: true)
+      peer.window_update(1, 5)
+      peer.said.should be_empty
+    end
+  end
+
+  describe "the client's streams" do
+    it "have odd and growing identifiers" do
+      expect_connection_error(Code::PROTOCOL_ERROR) { Peer.ready.request(2) }
+      peer = Peer.ready
+      peer.request!(5)
+      expect_connection_error(Code::STREAM_CLOSED) { peer.request(3) }
+    end
+
+    it "can't be used before they are opened" do
+      expect_connection_error(Code::PROTOCOL_ERROR, "idle") { Peer.ready.data(1, "a") }
+      expect_connection_error(Code::PROTOCOL_ERROR, "idle") { Peer.ready.window_update(1, 1) }
+      expect_connection_error(Code::PROTOCOL_ERROR, "idle") { Peer.ready.reset(1) }
+    end
+
+    it "can't be used once the client ended them" do
+      peer = Peer.ready
+      peer.request!(1)
+      peer.data(1, "a")
+      peer.request!(3)
+      peer.request(3, [{"x", "1"}])
+      peer.said.should eq(["RST_STREAM 1 STREAM_CLOSED", "RST_STREAM 3 STREAM_CLOSED"])
+    end
+
+    it "can't be used once they are closed" do
+      peer = Peer.ready
+      peer.request!(1)
+      peer.reset(1)
+      # these may cross on the wire
+      peer.window_update(1, 1)
+      peer.reset(1)
+      expect_connection_error(Code::STREAM_CLOSED) { peer.data(1, "a") }
+    end
+
+    it "can't depend on themselves" do
+      peer = Peer.ready
+      peer.send(Type::HEADERS, Flag::PRIORITY | Flag::END_HEADERS | Flag::END_STREAM, 1, "0000000110".hexbytes + peer.encoder.encode(Peer::GET)).should be_nil
+      peer.said.should eq(["RST_STREAM 1 PROTOCOL_ERROR"])
+      expect_connection_error(Code::PROTOCOL_ERROR) { peer.send(Type::PRIORITY, 0_u8, 3, "0000000310".hexbytes) }
+    end
+
+    it "end for the handler when the client cancels" do
+      peer = Peer.ready
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.data(1, "abc")
+      peer.reset(1)
+      expect_raises(IO::Error, "cancelled") { peer.connection.read(stream, Bytes.new(1)) }
+      expect_raises(IO::Error, "cancelled") { peer.respond(stream) }
+      expect_raises(IO::Error, "cancelled") { peer.connection.write(stream, Bytes.new(1)) }
+      expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
+      peer.said.should be_empty
+    end
+  end
+
+  describe "a header block" do
+    it "may come in pieces, with nothing in between" do
+      peer = Peer.ready
+      block = peer.encoder.encode(Peer::GET)
+      peer.send(Type::HEADERS, Flag::END_STREAM, 1, block[0, 2]).should be_nil
+      peer.connection.in_header_block?.should be_true
+      peer.send(Type::CONTINUATION, 0_u8, 1, block[2, 1]).should be_nil
+      peer.send(Type::CONTINUATION, Flag::END_HEADERS, 1, block + 3).should_not be_nil
+      peer.connection.in_header_block?.should be_false
+
+      peer.send(Type::HEADERS, 0_u8, 3, block)
+      expect_connection_error(Code::PROTOCOL_ERROR, "inside a header block") { peer.ping }
+      peer = Peer.ready
+      peer.send(Type::HEADERS, 0_u8, 1, block)
+      expect_connection_error(Code::PROTOCOL_ERROR, "inside a header block") { peer.send(Type::CONTINUATION, Flag::END_HEADERS, 3) }
+      expect_connection_error(Code::PROTOCOL_ERROR, "outside a header block") { Peer.ready.send(Type::CONTINUATION, 0_u8, 1) }
+    end
+
+    it "must be decodable" do
+      expect_connection_error(Code::COMPRESSION_ERROR) { Peer.ready.send(Type::HEADERS, Flag::END_HEADERS, 1, Bytes[0x80]) }
+    end
+
+    it "is decoded even when the stream is refused, to keep the table in step" do
+      peer = Peer.ready(max_concurrent_streams: 1)
+      peer.request!(1)
+      peer.request(3, Peer::GET + [{"x-new", "value"}]).should be_nil
+      peer.reset(1)
+      peer.request!(5, Peer::GET + [{"x-new", "value"}]).request.headers["X-New"].should eq("value")
+    end
+  end
+
+  describe "flow control" do
+    it "sends no more than the stream's window" do
+      peer = Peer.new
+      peer.settings({4, 10})
+      peer.output
+      stream = peer.request!(1)
+      peer.connection.write(stream, Bytes.new(25)).should eq(25)
+      peer.connection.finish(stream)
+      peer.said.should eq(["DATA 1 10"])
+      peer.said.should be_empty
+      peer.window_update(1, 1)
+      peer.said.should eq(["DATA 1 1"])
+      peer.window_update(1, 100)
+      peer.said.should eq(["DATA 1 14 END"])
+    end
+
+    it "sends no more than the connection's window, and lets others end" do
+      peer = Peer.new(send_buffer_size: 100_000)
+      peer.settings({4, 1_000_000})
+      peer.output
+      stream = peer.request!(1)
+      peer.connection.write(stream, Bytes.new(70_000))
+      peer.output.sum(&.payload.size).should eq(65_535)
+      empty = peer.request!(3)
+      peer.connection.finish(empty)
+      peer.said.should eq(["DATA 3 0 END"])
+      peer.window_update(0, 10)
+      peer.said.should eq(["DATA 1 10"])
+    end
+
+    it "follows changes of the initial window, below zero too" do
+      peer = Peer.new
+      peer.settings({4, 100})
+      peer.output
+      stream = peer.request!(1)
+      peer.connection.write(stream, Bytes.new(300))
+      peer.said.should eq(["DATA 1 100"])
+      peer.settings({4, 40})
+      peer.window_update(1, 60)
+      peer.said.should eq(["SETTINGS ACK"])
+      peer.window_update(1, 1)
+      peer.said.should eq(["DATA 1 1"])
+      peer.settings({4, 50})
+      peer.said.should eq(["SETTINGS ACK", "DATA 1 10"])
+    end
+
+    it "refuses windows that overflow" do
+      peer = Peer.ready
+      peer.request!(1)
+      peer.window_update(1, 0x7fff_ffff)
+      peer.said.should eq(["RST_STREAM 1 FLOW_CONTROL_ERROR"])
+      expect_connection_error(Code::FLOW_CONTROL_ERROR) { peer.window_update(0, 0x7fff_ffff) }
+      peer = Peer.ready
+      peer.request!(1)
+      peer.window_update(1, 1)
+      expect_connection_error(Code::FLOW_CONTROL_ERROR) { peer.settings({4, 0x7fff_ffff}) }
+    end
+
+    it "refuses data above the stream's window, and above the connection's" do
+      peer = Peer.ready(stream_window_size: 10)
+      peer.request!(1, Peer::POST, end_stream: false)
+      peer.data(1, "a" * 11)
+      peer.said.should eq(["RST_STREAM 1 FLOW_CONTROL_ERROR"])
+
+      peer = Peer.ready(stream_window_size: 100_000, connection_window_size: 65_535)
+      peer.request!(1, Peer::POST, end_stream: false)
+      3.times { peer.data(1, Bytes.new(16_384)) }
+      peer.data(1, Bytes.new(16_383))
+      expect_connection_error(Code::FLOW_CONTROL_ERROR) { peer.data(1, "a") }
+    end
+
+    it "applies its own window once the client knows it" do
+      peer = Peer.new(stream_window_size: 10)
+      peer.settings
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.data(1, "a" * 20)
+      peer.settings_ack
+      peer.output
+      read_all(peer, stream)
+      peer.said.should eq(["WINDOW_UPDATE 1 +20"])
+      peer.data(1, "a" * 10)
+      peer.data(1, "a")
+      peer.said.should eq(["RST_STREAM 1 FLOW_CONTROL_ERROR"])
+    end
+
+    it "gives back data nobody reads, and padding: the connection never stalls" do
+      peer = Peer.ready(connection_window_size: 65_535)
+      # cancelled by the client, ended by the server, refused, and all padding
+      200.times do |round|
+        id = 4 * round + 1
+        cancelled = peer.request!(id, Peer::POST, end_stream: false)
+        2.times { peer.data(id, Bytes.new(10_000)) }
+        round.even? ? peer.reset(id) : peer.respond(cancelled, end_stream: true)
+        peer.data(id, Bytes.new(10_000)) if round.odd?
+        padded = peer.request!(id + 2, Peer::POST, end_stream: false)
+        peer.send(Type::DATA, Flag::PADDED | Flag::END_STREAM, id + 2, Bytes.new(201).tap { |bytes| bytes[0] = 200 })
+        peer.respond(padded, end_stream: true)
+        peer.output
+      end
+    end
+
+    it "takes turns between streams" do
+      peer = Peer.ready
+      streams = [peer.request!(1), peer.request!(3), peer.request!(5)]
+      streams.each { |stream| peer.connection.write(stream, Bytes.new(20_000)) }
+      peer.said.should eq([1, 3, 5].map { |id| "DATA #{id} 16384" } + [1, 3, 5].map { |id| "DATA #{id} 3616" })
+    end
+
+    it "keeps no more than the buffer of a response" do
+      peer = Peer.ready(send_buffer_size: 100)
+      stream = peer.request!(1)
+      peer.connection.write(stream, Bytes.new(150)).should eq(100)
+      peer.connection.write(stream, Bytes.new(50)).should eq(0)
+      peer.output
+      peer.connection.write(stream, Bytes.new(50)).should eq(50)
+    end
+  end
+
+  describe "settings" do
+    it "limits the size of the table for response headers" do
+      peer = Peer.new
+      peer.settings({1, 0})
+      peer.output
+      decoder = HTTP2::HPACK::Decoder.new(0)
+      2.times do |i|
+        stream = peer.request!(2 * i + 1)
+        peer.connection.respond(stream, [{":status", "200"}, {"x-name", "value"}], true)
+        decoder.decode(peer.output[0].payload).fields.last.should eq({"x-name", "value"})
+      end
+    end
+
+    it "splits header blocks over the largest frame the client takes" do
+      peer = Peer.ready
+      stream = peer.request!(1)
+      peer.connection.respond(stream, [{":status", "200"}, {"x-large", "~" * 20_000}], true)
+      frames = peer.output
+      frames.map(&.name).uniq!.should eq(["HEADERS", "CONTINUATION"])
+      frames.all? { |frame| frame.payload.size <= 16_384 }.should be_true
+      frames.last.flags.should eq(Flag::END_HEADERS)
+    end
+  end
+
+  it "answers PING, and refuses what a client may not send" do
+    peer = Peer.ready
+    peer.ping(data: "0102030405060708".hexbytes)
+    frame = peer.output[0]
+    {frame.name, frame.ack?, frame.payload.hexstring}.should eq({"PING", true, "0102030405060708"})
+    expect_connection_error(Code::PROTOCOL_ERROR) { peer.send(Type::PUSH_PROMISE, 0_u8, 1, Bytes.new(4)) }
+    expect_connection_error(Code::FRAME_SIZE_ERROR) { peer.send(Type::DATA, 0_u8, 1, Bytes.new(16_385)) }
+  end
+
+  it "ignores unknown frames and settings" do
+    peer = Peer.ready
+    peer.send(0x42_u8, 0xff_u8, 7, Bytes.new(3))
+    peer.settings({0x4242, 1})
+    peer.said.should eq(["SETTINGS ACK"])
+  end
+
+  describe "against floods" do
+    it "stops a client that opens and cancels requests" do
+      peer = Peer.ready(reset_burst: 50, reset_rate: 0)
+      expect_connection_error(Code::ENHANCE_YOUR_CALM, "reset") do
+        100.times { |i| peer.request!(2 * i + 1); peer.reset(2 * i + 1) }
+      end
+      peer.connection.idle_since.should_not be_nil
+    end
+
+    it "stops a client that makes the server reset its requests" do
+      {->(peer : Peer, id : Int32) { peer.window_update(id, 0x7fff_ffff) },
+       ->(peer : Peer, id : Int32) { peer.data(id, "after the end") },
+       ->(peer : Peer, id : Int32) { peer.send(Type::PRIORITY, 0_u8, id, Bytes.new(1)); nil },
+      }.each do |provoke|
+        peer = Peer.ready(reset_burst: 50, reset_rate: 0)
+        expect_connection_error(Code::ENHANCE_YOUR_CALM, "reset") do
+          100.times { |i| peer.request!(2 * i + 1); provoke.call(peer, 2 * i + 1); peer.output }
+        end
+      end
+    end
+
+    it "stops a client that sends malformed or oversized requests" do
+      [{"X", "1"}, {"x", "a" * 20_000}].each do |field|
+        peer = Peer.ready(reset_burst: 50, reset_rate: 0)
+        expect_connection_error(Code::ENHANCE_YOUR_CALM, "reset") do
+          100.times { |i| peer.request(2 * i + 1, Peer::GET + [field]); peer.output }
+        end
+      end
+    end
+
+    it "lets a client cancel as many requests as it lets end" do
+      peer = Peer.ready(reset_burst: 10, reset_rate: 0)
+      500.times do |i|
+        peer.request!(4 * i + 1)
+        peer.reset(4 * i + 1)
+        peer.respond(peer.request!(4 * i + 3), end_stream: true)
+        peer.output
+      end
+    end
+
+    it "stops frames that do nothing" do
+      {->(peer : Peer) { peer.ping },
+       ->(peer : Peer) { peer.ping(ack: true) },
+       ->(peer : Peer) { peer.settings },
+       ->(peer : Peer) { peer.settings_ack },
+       ->(peer : Peer) { peer.send(Type::PRIORITY, 0_u8, 9, Bytes.new(5)); nil },
+       ->(peer : Peer) { peer.send(0x42_u8); nil },
+       ->(peer : Peer) { peer.window_update(0, 1) },
+       ->(peer : Peer) { peer.window_update(1, 1) },
+       ->(peer : Peer) { peer.reset(1) },
+      }.each_with_index do |send, index|
+        peer = Peer.ready(control_burst: 100, control_rate: 0, reset_burst: 1000)
+        peer.request!(1)
+        expect_connection_error(Code::ENHANCE_YOUR_CALM) do
+          200.times { send.call(peer); peer.output }
+          fail "flood #{index} was not stopped"
+        end
+      end
+    end
+
+    it "stops empty DATA frames" do
+      peer = Peer.ready
+      peer.request!(1, Peer::POST, end_stream: false)
+      expect_connection_error(Code::ENHANCE_YOUR_CALM, "empty DATA") { 20.times { peer.data(1, "") } }
+    end
+
+    it "takes the window updates of a client that receives data" do
+      peer = Peer.ready(control_burst: 10, control_rate: 0)
+      stream = peer.request!(1)
+      1000.times do
+        peer.connection.write(stream, Bytes.new(100)).should eq(100)
+        peer.output
+        peer.window_update(1, 100)
+        peer.window_update(0, 100)
+      end
+    end
+
+    it "stops a client that does not read the answers" do
+      peer = Peer.ready(max_queued_replies: 50)
+      expect_connection_error(Code::ENHANCE_YOUR_CALM, "not read") { 100.times { peer.ping } }
+    end
+
+    it "stops a header block without an end, by frames and by size" do
+      peer = Peer.ready
+      peer.send(Type::HEADERS, 0_u8, 1, Bytes.empty)
+      expect_connection_error(Code::ENHANCE_YOUR_CALM, "endless") { 100.times { peer.send(Type::CONTINUATION, 0_u8, 1) } }
+      peer = Peer.ready(max_header_list_size: 100_000)
+      peer.send(Type::HEADERS, 0_u8, 1, Bytes.empty)
+      sent = 0
+      expect_connection_error(Code::ENHANCE_YOUR_CALM, "endless") { 100.times { peer.send(Type::CONTINUATION, 0_u8, 1, Bytes.new(16_384)); sent += 1 } }
+      sent.should be <= 24
+    end
+
+    it "makes the reader wait while responses pile up" do
+      peer = Peer.ready
+      large = [{":status", "200"}, {"etag", "~" * 30_000}]
+      10.times { |i| peer.connection.respond(peer.request!(2 * i + 1), large, true) }
+      waited = Channel(Nil).new
+      spawn { peer.connection.wait_for_room; waited.send(nil) }
+      select
+      when waited.receive then fail "did not wait"
+      when timeout(20.milliseconds)
+      end
+      peer.output
+      select
+      when waited.receive
+      when timeout(1.second) then fail "still waits"
+      end
+    end
+  end
+
+  describe "the end" do
+    it "comes in two steps, and loses no request" do
+      peer = Peer.ready
+      first = peer.request!(1)
+      peer.connection.prepare_to_leave
+      goaway, ping = peer.output
+      {goaway.name, goaway.number, goaway.code}.should eq({"GOAWAY", 0x7fff_ffff, Code::NO_ERROR})
+      ping.name.should eq("PING")
+      # sent before the client knew
+      second = peer.request!(3)
+      peer.ping(ack: true, data: ping.payload)
+      goaway = peer.output[0]
+      {goaway.name, goaway.number}.should eq({"GOAWAY", 3})
+      peer.connection.finished?.should be_false
+      # it knew
+      peer.request(5).should be_nil
+      peer.said.should be_empty
+      peer.respond(first, end_stream: true)
+      peer.respond(second, end_stream: true)
+      # wakes the reader
+      peer.said.should eq(["HEADERS 1 END", "HEADERS 3 END", "PING"])
+      peer.connection.finished?.should be_true
+    end
+
+    it "tells the client why, and the handlers" do
+      peer = Peer.ready
+      stream = peer.request!(1)
+      peer.connection.fail(HTTP2::ConnectionError.new(Code::PROTOCOL_ERROR, "a reason"))
+      frame = peer.output[0]
+      {frame.name, frame.number, frame.code, String.new(frame.payload + 8)}.should eq({"GOAWAY", 1, Code::PROTOCOL_ERROR, "a reason"})
+      expect_raises(IO::Error) { peer.respond(stream) }
+      peer.connection.closed?.should be_true
+      # nothing is taken or said after it
+      peer.request(3).should be_nil
+      peer.connection.close
+      peer.said.should be_empty
+    end
+
+    it "comes after the last response when the client is leaving" do
+      peer = Peer.ready
+      stream = peer.request!(1)
+      peer.send(Type::GOAWAY, payload: Bytes.new(8))
+      peer.connection.finished?.should be_false
+      peer.respond(stream, end_stream: true)
+      peer.connection.finished?.should be_true
+    end
+
+    it "is noticed when a PING gets no answer" do
+      peer = Peer.ready
+      peer.connection.ping.should be_true
+      ping = peer.output[0]
+      peer.connection.ping.should be_false
+      peer.ping(ack: true, data: ping.payload)
+      peer.connection.ping.should be_true
+    end
+  end
+end

@@ -6,7 +6,7 @@ module HTTP2
 
     # What the peer lets this endpoint send. Negative after the peer lowered
     # its initial window size below what was sent already.
-    struct SendWindow
+    class SendWindow
       getter available : Int64
 
       def initialize(@available : Int64 = DEFAULT_WINDOW.to_i64)
@@ -28,7 +28,7 @@ module HTTP2
     # What this endpoint lets the peer send: what the peer may still send, and
     # what was received and dealt with since the peer was last told. The peer
     # is told once that makes half of the window.
-    struct ReceiveWindow
+    class ReceiveWindow
       # What the peer may still send.
       getter available : Int64
 

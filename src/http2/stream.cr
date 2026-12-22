@@ -48,19 +48,21 @@ module HTTP2
 
     # What came and was not read, and what the client may still send.
     getter received = ByteQueue.new
-    property receive_window : Flow::ReceiveWindow
+    getter receive_window : Flow::ReceiveWindow
     # The size of the body so far, to compare with content-length.
     property received_size = 0_u64
 
     # What the response has and the client did not get.
     getter outgoing = ByteQueue.new
-    property send_window : Flow::SendWindow
+    getter send_window : Flow::SendWindow
     # The response ends after `outgoing`.
     property? ending = false
     # In the connection's queue of streams with something to send.
     property? queued = false
 
-    # Why the stream was cut short.
+    # The client was sent the whole response.
+    property? answered = false
+    # Why the stream can't be read or written any more.
     property failure : String?
 
     @readable = Channel(Nil).new(1)
