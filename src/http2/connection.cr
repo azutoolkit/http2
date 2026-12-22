@@ -271,8 +271,9 @@ module HTTP2
       # a frame is newer than the header, if it came
       early = @early_priorities.delete(id)
       @early_priorities.reject! { |other, _| other < id } unless @early_priorities.empty?
-      stream.forwarded = FORWARDED.any? { |name| request.headers.has_key?(name) }
-      stream.priority = early || Priority.parse(request.headers["Priority"]?) unless stream.forwarded?
+      if (value = request.headers["Priority"]?) || early
+        stream.priority = early || Priority.parse(value) unless forwarded?(request)
+      end
       stream.body = !end_stream
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
@@ -436,7 +437,7 @@ module HTTP2
 
       priority = Priority.parse(frame.value)
       if stream = @streams[id]?
-        return if stream.forwarded?
+        return if forwarded?(stream.request)
         queued = stream.queued?
         ready(stream.priority).delete(stream) if queued
         stream.priority = priority
@@ -444,6 +445,10 @@ module HTTP2
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
+    end
+
+    private def forwarded?(request : Message::Request) : Bool
+      FORWARDED.any? { |name| request.headers.has_key?(name) }
     end
 
     # A frame for a stream that is not open. Those a client may send before it
@@ -506,13 +511,16 @@ module HTTP2
     # Writes one DATA frame. False when none can be sent.
     private def take_data(io : IO::Memory) : Bool
       Priority::LEVELS.times do |urgency|
-        {@whole_next, !@whole_next}.each do |whole|
-          next unless take_data(io, @ready[urgency * 2 + (whole ? 1 : 0)])
-          @whole_next = !whole
-          return true
-        end
+        return true if take_data(io, urgency, @whole_next) || take_data(io, urgency, !@whole_next)
       end
       false
+    end
+
+    private def take_data(io : IO::Memory, urgency : Int32, whole : Bool) : Bool
+      queue = @ready.unsafe_fetch(urgency * 2 + (whole ? 1 : 0))
+      return false if queue.empty? || !take_data(io, queue)
+      @whole_next = !whole
+      true
     end
 
     private def ready(priority : Priority) : Deque(Stream)
