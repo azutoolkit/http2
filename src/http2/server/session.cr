@@ -33,8 +33,12 @@ module HTTP2
 
       def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config)
         @transport = Transport.new(io)
-        @remote_address = io.remote_address if io.responds_to?(:remote_address)
-        @local_address = io.local_address if io.responds_to?(:local_address)
+        begin
+          @remote_address = io.remote_address if io.responds_to?(:remote_address)
+          @local_address = io.local_address if io.responds_to?(:local_address)
+        rescue Socket::Error
+          # the client has left already: reading will tell
+        end
         @connection = Connection.new(@config)
         @buffers = Buffers.new
         @mutex = Mutex.new

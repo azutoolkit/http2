@@ -85,6 +85,61 @@ describe HTTP2::Server do
       end
     end
 
+    it "hold nothing of other ones, though their memory is used again" do
+      secret = "secret" * 5000
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        response = context.response
+        case context.request.path
+        when "/secret" then response.print(secret)
+        when "/raise"
+          response.print(secret)
+          raise "a bug"
+        when "/reset"
+          response.print(secret)
+          response.reset
+          response.print("clean")
+        when "/late"
+          response.print("clean")
+          response.close
+          # the response has ended, and its memory with it
+          expect_raises(IO::Error) { response.print(secret) }
+        else
+          # in small pieces, over a moment
+          20.times { response.print("clean"); Fiber.yield }
+        end
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        Log.capture("http2.server") do
+          20.times do |i|
+            ids = %w(/secret /clean /raise /reset /late /clean /secret /clean).map { |path| {path, client.request("GET", path)} }
+            client.reset(ids[6][1]) if i.odd?
+            ids.each do |path, id|
+              next if id == ids[6][1]
+              response = client.wait(id)
+              case path
+              when "/secret" then response.text.should eq(secret)
+              when "/raise"  then response.text.should_not contain("secret")
+              when "/clean"  then response.text.should eq("clean" * 20)
+              else                response.text.should eq("clean")
+              end
+            end
+          end
+        end
+      end
+    end
+
+    it "come whole after the connection was quiet, and gave its memory up" do
+      with_tls_server do |address|
+        client = Client.new(tls(address, "h2"))
+        client.get("/large").body.size.should eq(1_000_000)
+        client.request("GET", "/version") # its answer is not read before the pause
+        sleep HTTP2::Server::Session::QUIET_TIME + 200.milliseconds
+        client.get("/large").body.size.should eq(1_000_000)
+        client.responses[3].text.should start_with("HTTP/2")
+      end
+    end
+
     it "have no body for HEAD, 204 and 304" do
       with_server do |address|
         client = connect(address)
@@ -207,6 +262,19 @@ describe HTTP2::Server do
         eventually { server.http2_server.connections == 0 }
       end
     end
+  end
+
+  it "is not surprised by a client that left before its connection began" do
+    listener = TCPServer.new("127.0.0.1", 0)
+    client = TCPSocket.new("127.0.0.1", listener.local_address.port)
+    socket = listener.accept
+    client.linger = 0
+    client.close
+    expect_raises(Socket::Error) { socket.remote_address }
+    HTTP2::Server.new(->(_context : HTTP::Server::Context) { }).serve(socket)
+  ensure
+    socket.try(&.close)
+    listener.try(&.close)
   end
 
   describe "a bug below the connection" do
