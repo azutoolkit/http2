@@ -52,6 +52,8 @@ module HTTP2
 
     # When its response is sent, among others.
     property priority = Priority.new
+    # Whether it came through a proxy, so that its priority does not count.
+    property? forwarded = false
 
     # What came and was not read, and what the client may still send.
     getter received = ByteQueue.new

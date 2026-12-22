@@ -417,6 +417,31 @@ describe HTTP2::Connection do
       end
     end
 
+    it "give half to those that can be used in parts, next to one that is sent whole" do
+      peer = Peer.ready
+      {1 => "u=2", 3 => "u=2, i", 5 => "u=2, i", 7 => "u=2"}.each do |id, priority|
+        stream = peer.request!(id, Peer::GET + [{"priority", priority}])
+        peer.respond(stream)
+        peer.connection.write(stream, Bytes.new(16_384 * 3))
+        peer.connection.finish(stream)
+      end
+      peer.window_update(0, 1_000_000)
+      peer.output.select(&.name.==("DATA")).map(&.stream_id).should eq([1, 3, 1, 5, 1, 3, 7, 5, 7, 3, 7, 5])
+    end
+
+    it "are not taken from requests that a proxy forwards: they may be of several clients" do
+      {"via", "forwarded", "x-forwarded-for"}.each do |name|
+        peer = Peer.ready
+        peer.priority_update(5, "u=0")
+        {1 => "u=7", 3 => "u=0", 5 => "u=7"}.each do |id, priority|
+          stream = peer.request!(id, Peer::GET + [{"priority", priority}, {name, "a"}])
+          peer.respond(stream)
+          peer.connection.write(stream, Bytes.new(10))
+        end
+        peer.said.select(&.starts_with?("DATA")).should eq(["DATA 1 10", "DATA 3 10", "DATA 5 10"])
+      end
+    end
+
     it "change with PRIORITY_UPDATE, which may come before the request" do
       peer = Peer.ready
       peer.priority_update(5, "u=0")

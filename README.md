@@ -46,7 +46,9 @@ program exits, call `server.http2_server.shutdown` after it.
 
 Clients say what they need first with the `Priority` header and PRIORITY_UPDATE frames
 ([RFC 9218](https://www.rfc-editor.org/rfc/rfc9218)), as browsers do: the most urgent responses are sent first. Of those
-as urgent, the ones the client can use in parts share the connection, and the others are sent whole, one after the other.
+as urgent, the ones the client can use in parts share half of the connection, and the others get the other half, one after
+the other. The priority of a request with `Via`, `Forwarded` or `X-Forwarded-For` does not count: a proxy may carry several
+clients on one connection, and none may push the others back.
 
 A handler can tell the client what to load before the response is ready, with 103 Early Hints:
 
@@ -103,8 +105,9 @@ to the Internet.
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
 tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and one for each request.
 
-The defences and the scheduling owe ideas, not code, to three implementations worth reading: Rust's
-[http2](https://docs.rs/http2), [Netty](https://netty.io) and [h2o](https://github.com/h2o/h2o).
+The defences and the scheduling owe ideas, not code, to four implementations worth reading: Rust's
+[http2](https://docs.rs/http2), [Netty](https://netty.io), [h2o](https://github.com/h2o/h2o) and Go's
+[http2](https://pkg.go.dev/golang.org/x/net/http2).
 
 ## Contributing
 
