@@ -63,6 +63,32 @@ private class FullDisk < Log::Backend
   end
 end
 
+# A client that sent all it has to say already: reading from it never waits. It
+# leaves once *answered* is closed, or when that takes too long.
+private class Hasty < IO
+  # How much the server took.
+  getter taken = 0
+
+  def initialize(@sent : Bytes, @answered : Channel(Nil))
+  end
+
+  def read(slice : Bytes) : Int32
+    count = Math.min(slice.size, @sent.size - @taken)
+    if count == 0
+      select
+      when @answered.receive?
+      when timeout(2.seconds)
+      end
+    end
+    @sent[@taken, count].copy_to(slice)
+    @taken += count
+    count
+  end
+
+  def write(slice : Bytes) : Nil
+  end
+end
+
 # Yields a client whose connection is served by the only fiber that runs at a time.
 private def in_one_lane(server : HTTP2::Server, &) : Nil
   ours, theirs = UNIXSocket.pair
@@ -172,6 +198,38 @@ describe HTTP2::Server do
         client.io.write(both.to_slice)
         client.wait(3).text.should eq("all at once")
       end
+    end
+
+    it "have a body that does not pile up while the handler could read it" do
+      size = 240_000
+      sent = IO::Memory.new
+      client = Client.new(sent)
+      # more than 65,535 bytes may only come from who knows the server's settings
+      client.send(Type::SETTINGS, Flag::ACK)
+      id = client.write_request(sent, "POST", "/", last: false)
+      (size // 16_000).times { HTTP2::Frame.write(sent, Type::DATA, 0_u8, id, Bytes.new(16_000)) }
+      HTTP2::Frame.write(sent, Type::DATA, Flag::END_STREAM, id, Bytes.empty)
+
+      answered = Channel(Nil).new
+      hasty = Hasty.new(sent.to_slice, answered)
+      read = ahead = 0
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        body = context.request.body.not_nil!
+        slice = Bytes.new(16_384)
+        while (count = body.read(slice)) > 0
+          ahead = Math.max(ahead, hasty.taken - read)
+          read += count
+        end
+      ensure
+        answered.close
+      end
+      done = Channel(Nil).new
+      # with one thread the handler only runs when the one who reads lets it
+      HTTP2::Server::Lane.run(HTTP2::Server::Lane.first(1)) { HTTP2::Server.new(handler).serve(hasty); done.send(nil) }
+      done.receive
+      read.should eq(size)
+      # 64 KB, and what the server reads at once
+      ahead.should be < 65_536 + 2 * HTTP2::Server::Input::LARGEST
     end
 
     {% if flag?(:linux) %}
