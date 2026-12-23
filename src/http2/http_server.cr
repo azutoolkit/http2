@@ -5,8 +5,8 @@ class HTTP::Server
   # The threads that serve connections, over HTTP/1.1 as well: each connection
   # stays on one. With 1, they are served where the server listens. With more,
   # handlers of several connections run at the same time. Set it before the server
-  # listens. More than two help little where responses are small, as all threads
-  # share one garbage collector, unless the program has `http2/busy_server`.
+  # listens. As all threads share one garbage collector, four serve fewer small
+  # responses than one, unless the program has `http2/busy_server`.
   getter threads : Int32 = 1
   @lanes : Array(HTTP2::Server::Lane)?
 
