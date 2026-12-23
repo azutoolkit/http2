@@ -57,7 +57,7 @@ module HTTP2
         end
         @connection = Connection.new(@config)
         @buffers = Buffers.new
-        @mutex = Mutex.new
+        @mutex = HTTP2.lock
         @started = Time.instant
       end
 
@@ -150,10 +150,9 @@ module HTTP2
           raise ConnectionError.new(ErrorCode::INADEQUATE_SECURITY, "TLS version or cipher suite")
         end
 
-        return unless read_preface
-        until @connection.finished?
-          return unless wait_for_frame && read_frame
-          @connection.wait_for_room
+        return if !read_preface || @connection.finished?
+        while wait_for_frame && read_frame
+          return unless @connection.wait_for_room
         end
       end
 

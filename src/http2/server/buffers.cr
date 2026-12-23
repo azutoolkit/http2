@@ -1,3 +1,5 @@
+require "../lock"
+
 module HTTP2
   class Server
     # The buffers of the responses of one connection, used again by the next
@@ -9,7 +11,7 @@ module HTTP2
       LIMIT = 4
 
       def initialize
-        @mutex = Mutex.new
+        @mutex = HTTP2.lock
         @free = Array(UInt8*).new(LIMIT)
       end
 

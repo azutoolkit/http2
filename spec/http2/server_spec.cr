@@ -428,6 +428,45 @@ describe HTTP2::Server do
   end
 
   describe "the connection" do
+    # A server that waits before it reads must hear of all that came until then.
+    it "ends when the client leaves, after all it asked for" do
+      with_server do |address|
+        [0, 1, 100].each do |requests|
+          [true, false].each do |together|
+            client = connect(address)
+            client.get("/") unless together
+            bytes = IO::Memory.new
+            ids = Array.new(requests) { client.write_request(bytes, "GET", "/version") }
+            client.io.write(bytes.to_slice)
+            Fiber.yield unless together
+            client.io.as(TCPSocket).close_write
+            client.io.as(TCPSocket).read_timeout = 2.seconds
+            while client.read
+            end
+            ids.count { |id| client.responses[id].ended? }.should eq(requests)
+          end
+        end
+      end
+    end
+
+    it "takes what comes in parts of any size, each after all before was read" do
+      with_server do |address|
+        client = connect(address)
+        # more than one read can take, exactly as much, and less
+        [60_000, 32_786, 16_384, 1024, 1023, 1].each do |size|
+          bytes = IO::Memory.new
+          id = client.write_request(bytes, "POST", "/echo", last: false)
+          count, rest = size.divmod(16_384)
+          count.times { HTTP2::Frame.write(bytes, Type::DATA, 0_u8, id, Bytes.new(16_384)) }
+          HTTP2::Frame.write(bytes, Type::DATA, Flag::END_STREAM, id, Bytes.new(rest))
+          client.io.write(bytes.to_slice[0, 7])
+          sleep 1.millisecond
+          client.io.write(bytes.to_slice + 7)
+          client.wait(id).body.size.should eq(size)
+        end
+      end
+    end
+
     it "ends with a reason when the client breaks the protocol" do
       with_server do |address|
         client = connect(address)

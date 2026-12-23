@@ -38,6 +38,8 @@ module HTTP2
 
       @tls : Tls?
       @write_timeout = 30.seconds
+      # Whether the last read took all there was.
+      @drained = false
       # What the client has to take in a second while something large is sent.
       property write_rate = 0
 
@@ -142,7 +144,20 @@ module HTTP2
         left = deadline - Time.instant
         raise IO::TimeoutError.new("read timed out") unless left.positive?
         self.read_timeout = left
-        (@tls || @io).read(slice)
+        wait_for_more if @drained
+        read = (@tls || @io).read(slice)
+        @drained = read < slice.size
+        read
+      end
+
+      # The next read would find nothing: it is not even tried. What comes after a
+      # read is told by `epoll` in any case, the end of the connection too. That a
+      # read which does not fill the memory took all there was is only true of TCP.
+      private def wait_for_more : Nil
+        {% if Crystal::EventLoop.has_constant?(:Epoll) %}
+          return unless (socket = @io).is_a?(TCPSocket)
+          Crystal::EventLoop.current.as?(Crystal::EventLoop::Epoll).try(&.wait_readable(socket))
+        {% end %}
       end
 
       # Sends *slice*.

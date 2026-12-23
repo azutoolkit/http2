@@ -798,6 +798,7 @@ describe HTTP2::Connection do
       goaway = peer.output[0]
       {goaway.name, goaway.number}.should eq({"GOAWAY", 3})
       peer.connection.finished?.should be_false
+      peer.connection.wait_for_room.should be_true
       # it knew
       peer.request(5).should be_nil
       peer.said.should be_empty
@@ -806,6 +807,7 @@ describe HTTP2::Connection do
       # wakes the reader
       peer.said.should eq(["HEADERS 1 END", "HEADERS 3 END", "PING"])
       peer.connection.finished?.should be_true
+      peer.connection.wait_for_room.should be_false
     end
 
     it "tells the client why, and the handlers" do
@@ -816,6 +818,7 @@ describe HTTP2::Connection do
       {frame.name, frame.number, frame.code, String.new(frame.payload + 8)}.should eq({"GOAWAY", 1, Code::PROTOCOL_ERROR, "a reason"})
       expect_raises(IO::Error) { peer.respond(stream) }
       peer.connection.closed?.should be_true
+      peer.connection.wait_for_room.should be_false
       # nothing is taken or said after it
       peer.request(3).should be_nil
       peer.connection.close
@@ -827,8 +830,10 @@ describe HTTP2::Connection do
       stream = peer.request!(1)
       peer.send(Type::GOAWAY, payload: Bytes.new(8))
       peer.connection.finished?.should be_false
+      peer.connection.wait_for_room.should be_true
       peer.respond(stream, end_stream: true)
       peer.connection.finished?.should be_true
+      peer.connection.wait_for_room.should be_false
     end
 
     it "is noticed when a PING gets no answer" do
