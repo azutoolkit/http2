@@ -6,8 +6,11 @@ module HTTP2
   # connection take turns with the ones sent whole.
   # :nodoc:
   class ReadyStreams
+    private QUEUES = Priority::LEVELS * 2
+
     # Two for each urgency: those that share, then those sent whole.
-    @queues = Array(Deque(Stream)).new(Priority::LEVELS * 2) { Deque(Stream).new }
+    # Most connections need one or two of them.
+    @queues = StaticArray(Deque(Stream)?, QUEUES).new(nil)
     # A bit for each queue that has something, the first one lowest.
     @filled = 0_u32
     # Which of the two comes next.
@@ -19,14 +22,16 @@ module HTTP2
 
     def push(stream : Stream, first : Bool = false) : Nil
       index = index(stream)
-      first ? @queues[index].unshift(stream) : @queues[index].push(stream)
+      queue = @queues[index] ||= Deque(Stream).new
+      first ? queue.unshift(stream) : queue.push(stream)
       @filled |= 1_u32 << index
     end
 
     def delete(stream : Stream) : Nil
       index = index(stream)
-      @queues[index].delete(stream)
-      update(index)
+      return unless queue = @queues[index]
+      queue.delete(stream)
+      update(index, queue)
     end
 
     # Yields the queues in their order, until the block says that it took a
@@ -38,8 +43,9 @@ module HTTP2
         # when both have something
         index += 1 if index.even? && @whole_next && left.bit(index + 1) == 1
 
-        taken = yield @queues.unsafe_fetch(index)
-        update(index)
+        queue = @queues.unsafe_fetch(index).not_nil!
+        taken = yield queue
+        update(index, queue)
         if taken
           @whole_next = index.even?
           return true
@@ -53,8 +59,8 @@ module HTTP2
       stream.priority.urgency * 2 + (stream.priority.whole? ? 1 : 0)
     end
 
-    private def update(index : Int32) : Nil
-      @queues[index].empty? ? (@filled &= ~(1_u32 << index)) : (@filled |= 1_u32 << index)
+    private def update(index : Int32, queue : Deque(Stream)) : Nil
+      queue.empty? ? (@filled &= ~(1_u32 << index)) : (@filled |= 1_u32 << index)
     end
   end
 end
