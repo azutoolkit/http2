@@ -3,6 +3,7 @@ require "../spec_helper"
 require "../../src/http2/server"
 require "../support/certificate"
 require "../support/client"
+require "../support/peer"
 
 private alias Code = HTTP2::ErrorCode
 private alias Ending = HTTP2::Server::Ending
@@ -391,6 +392,29 @@ describe HTTP2::Server do
       Math.max(alone, together).should be < 1_850
       theirs.close
       done.receive
+    end
+  end
+
+  describe "a response that was sent" do
+    it "is over at once, however busy the server is" do
+      peer = Peer.ready
+      config = HTTP2::Server::Config.new
+      response = HTTP2::Server::Response.new(peer.connection, peer.request!(1), nil, config, HTTP2::Server::Buffers.new)
+      response.print "ok"
+      response.close
+
+      # the event loop only gets its turn when no fiber can run
+      turns, busy = 0, true
+      spawn do
+        while busy && (turns += 1) < 100_000
+          Fiber.current.enqueue
+          Fiber.suspend
+        end
+      end
+      spawn { peer.output }
+      response.wait
+      busy = false
+      turns.should be < 100_000
     end
   end
 

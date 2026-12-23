@@ -79,10 +79,18 @@ module HTTP2
         return if @connection.answered?(@stream)
         # The fiber that writes takes its turn. For most responses that is
         # enough, and costs less than to wait with a time limit.
-        Fiber.yield
+        let_others_run
         until @connection.answered?(@stream, or_wait: true)
           wait_for_client
         end
+      end
+
+      # Behind all fibers that can run now. `Fiber.yield` waits for the event loop
+      # as well, which is not asked while there is something to run: under load,
+      # thousands of finished responses would pile up there.
+      private def let_others_run : Nil
+        Fiber.current.enqueue
+        Fiber.suspend
       end
 
       # Sends *headers* before the response, in one with status 103 (RFC 8297):
