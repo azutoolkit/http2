@@ -695,7 +695,11 @@ module HTTP2
         prioritize(stream, stream.priority)
       end
       @block_to_send.clear
-      @encoder.encode(@block_to_send, fields)
+      if fields.is_a?(Message::ResponseFields)
+        fields.encode(@encoder, @block_to_send)
+      else
+        @encoder.encode(@block_to_send, fields)
+      end
       Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
     end
 
@@ -972,6 +976,7 @@ module HTTP2
         @block_to_send = IO::Memory.new
         @fields = Message::Fields.new
         @heads.clear
+        @encoder.rest
         @streams.each_value do |stream|
           stream.received.trim
           account(stream) { stream.outgoing.trim }

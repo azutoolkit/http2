@@ -679,6 +679,19 @@ describe HTTP2::Server do
     end
   end
 
+  describe "memory for response headers" do
+    it "is little for those that are set each time" do
+      names = Array.new(30) { |i| "X-Field-#{i}" }
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        names.each { |name| context.response.headers[name] = "value" }
+      end
+      in_one_lane(HTTP2::Server.new(handler)) do |client|
+        10.times { client.get("/") }
+        allocated(client.io, client, 500, at_once: 10).should be < 3_600
+      end
+    end
+  end
+
   describe "an idle connection" do
     it "has no buffer, and no fiber that writes" do
       with_server { |address, server| check_idle(connect(address), server) }

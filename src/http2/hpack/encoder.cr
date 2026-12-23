@@ -30,6 +30,22 @@ module HTTP2::HPACK
 
     getter table : DynamicTable
 
+    # A header a handler sets has mostly the same strings each time: literals and
+    # constants. What they became last time: *at* is where the field was added to
+    # the table, or its place in the static one below zero.
+    private record Seen, name : String, value : String, at : Int64
+
+    # How many are remembered: a power of two.
+    private SEEN = 64
+
+    # From which response on: many connections send only a few, and have no use
+    # for the memory.
+    private WARM = 8
+
+    # `rest` forgets them, and begins to count again.
+    @seen : Slice(Seen?)?
+    @blocks = 0
+
     @known : Hash(String, Known)
     # Where fields and names were last added to the table: the value of
     # `DynamicTable#inserted` after that.
@@ -61,26 +77,64 @@ module HTTP2::HPACK
     end
 
     def encode(io : IO, fields : Enumerable({String, String})) : Nil
-      if smallest = @smallest
-        HPACK.write_integer(io, 0x20_u8, 5, smallest)
-        HPACK.write_integer(io, 0x20_u8, 5, @table.max_size) unless smallest == @table.max_size
-        @smallest = nil
-      end
+      begin_block(io)
       fields.each { |name, value| field(io, name, value) }
     end
 
-    private def field(io : IO, name : String, value : String) : Nil
+    # Writes the field that these very strings became the last time. False when
+    # that is not known: `encode_new` has to follow.
+    def repeat?(io : IO, name : String, value : String) : Bool
+      seen = @seen.try(&.unsafe_fetch(slot(name, value)))
+      return false unless seen && seen.name.same?(name) && seen.value.same?(value)
+      index = seen.at < 0 ? -seen.at.to_i : position(seen.at)
+      return false unless index
+      HPACK.write_integer(io, 0x80_u8, 7, index)
+      true
+    end
+
+    # Encodes a field, and remembers it by the strings a handler gave.
+    def encode_new(io : IO, given_name : String, given_value : String, name : String, value : String) : Nil
+      at = field(io, name, value)
+      return unless at && @blocks > WARM
+      seen = @seen ||= Slice(Seen?).new(SEEN, nil)
+      seen[slot(given_name, given_value)] = Seen.new(given_name, given_value, at)
+    end
+
+    # Gives up memory that only makes it faster.
+    def rest : Nil
+      @seen = nil
+      @blocks = 0
+    end
+
+    # Announces a new size of the table, if there is one, before the fields.
+    def begin_block(io : IO) : Nil
+      @blocks += 1 if @blocks <= WARM
+      return unless smallest = @smallest
+      HPACK.write_integer(io, 0x20_u8, 5, smallest)
+      HPACK.write_integer(io, 0x20_u8, 5, @table.max_size) unless smallest == @table.max_size
+      @smallest = nil
+    end
+
+    private def slot(name : String, value : String) : Int32
+      (((name.object_id >> 4) ^ (value.object_id >> 5)) & (SEEN - 1)).to_i
+    end
+
+    # Returns where it is in the tables, if a later block may refer to it.
+    private def field(io : IO, name : String, value : String) : Int64?
       # most fields have the value they had the last time
       latest = position(@names[name]?)
       if latest && @table[latest - STATIC_TABLE.size - 1]?.try(&.[1]) == value
-        return HPACK.write_integer(io, 0x80_u8, 7, latest)
+        HPACK.write_integer(io, 0x80_u8, 7, latest)
+        return @names[name]
       end
 
       known = @known[name]? || ORDINARY
       if index = find(known, name, value, latest)
-        return HPACK.write_integer(io, 0x80_u8, 7, index)
+        HPACK.write_integer(io, 0x80_u8, 7, index)
+        return index <= STATIC_TABLE.size ? -index.to_i64 : @fields[{name, value}]
       end
 
+      added = nil
       index = known.index > 0 ? known.index : latest || 0
       if known.sensitive
         HPACK.write_integer(io, 0x10_u8, 4, index)
@@ -88,10 +142,11 @@ module HTTP2::HPACK
         HPACK.write_integer(io, 0x00_u8, 4, index)
       else
         HPACK.write_integer(io, 0x40_u8, 6, index)
-        remember(name, value)
+        added = @table.inserted if remember(name, value)
       end
       string(io, name) if index == 0
       string(io, value)
+      added
     end
 
     # The index of a field that is in one of the tables, value and all. None of
@@ -102,15 +157,16 @@ module HTTP2::HPACK
       position(@fields[{name, value}]?) if latest
     end
 
-    private def remember(name : String, value : String) : Nil
-      return unless @table.add(name, value)
+    private def remember(name : String, value : String) : Bool
+      return false unless @table.add(name, value)
       @fields[{name, value}] = @table.inserted
       @names[name] = @table.inserted
-      return unless @fields.size > 2 * @table.size + 16
+      return true unless @fields.size > 2 * @table.size + 16
       # entries leave the table without a word: forget them now and then
       oldest = @table.inserted - @table.size
       @fields.reject! { |_, at| at <= oldest }
       @names.reject! { |_, at| at <= oldest }
+      true
     end
 
     # The index of the entry added as the *at*-th, if it is still in the table.
