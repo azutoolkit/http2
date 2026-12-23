@@ -42,6 +42,9 @@ module HTTP2
 
     # Signalled when there is something to `take`.
     getter output = Signal.new
+    # Whether the one who takes lets requests begin first. For those who wait for
+    # it, and may know it late: without the lock.
+    property? gathering = false
     # Signalled when the control frames were taken.
     @room = Signal.new
 
@@ -72,8 +75,8 @@ module HTTP2
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
     @data_sent = 0_u64
-    # Responses that have an end the client was not sent yet: no handler waits
-    # for them any more. When those have to be looked at next.
+    # Responses that were left to be sent, with their end: no handler waits for
+    # them any more. When those have to be looked at next.
     @finished = 0
     @look_at : Time::Instant?
     # The memory of what waits to be sent, of all streams.
@@ -694,12 +697,14 @@ module HTTP2
     end
 
     # Takes all of *slice* without copying it: it must not change until `returned?`
-    # says so. False when that can't be.
-    def lend(stream : Stream, slice : Bytes) : Bool
+    # says so. False when that can't be. With the *last* of a response goes its
+    # end, unless the handler may still read from the request, which that ends too.
+    def lend(stream : Stream, slice : Bytes, last : Bool = false) : Bool
       @mutex.synchronize do
         check_open(stream)
         return false if stream.in_flight? || !stream.lent.empty?
         stream.lent = slice
+        stream.ending = last && !stream.state.receiving? && stream.received.empty?
         enqueue(stream)
         true
       end
@@ -711,8 +716,8 @@ module HTTP2
     def returned?(stream : Stream) : Bool
       @mutex.synchronize do
         unless stream.in_flight?
+          return true if stream.lent.empty? && (stream.state.sending? || (stream.ending? && !stream.failure))
           raise IO::Error.new(stream.failure || "the response has ended") unless stream.state.sending?
-          return true if stream.lent.empty?
         end
         stream.expect_writable
         false
@@ -742,7 +747,7 @@ module HTTP2
     def finish(stream : Stream) : Nil
       @mutex.synchronize do
         check_open(stream)
-        stream.ending = true
+        stream.ending = stream.left = true
         @finished += 1
         enqueue(stream)
       end
@@ -785,7 +790,7 @@ module HTTP2
         least = @config.stall_timeout
         slow = nil
         @streams.each_value do |stream|
-          next unless stream.ending?
+          next unless stream.left?
           left = patience(stream, now)
           left.positive? ? (least = Math.min(least, left)) : (slow ||= [] of Stream) << stream
         end
@@ -975,7 +980,7 @@ module HTTP2
 
     private def remove(stream : Stream, failure : String?) : Nil
       return unless @streams.delete(stream.id)
-      @finished -= 1 if stream.ending?
+      @finished -= 1 if stream.left?
       @idle_since = Time.instant if @streams.empty?
       @ready.delete(stream) if stream.queued?
       stream.queued = false

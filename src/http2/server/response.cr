@@ -142,8 +142,9 @@ module HTTP2
         true
       end
 
-      protected def send_data(slice : Bytes) : Nil
-        return if slice.size >= SMALLEST_LOAN && lend(slice)
+      # After it, the body has *size* bytes.
+      protected def send_data(slice : Bytes, size : Int64) : Nil
+        return if slice.size >= SMALLEST_LOAN && lend(slice, last: headers["Content-Length"]? == size.to_s)
         until slice.empty?
           count = @connection.write(@stream, slice)
           slice += count
@@ -153,9 +154,13 @@ module HTTP2
 
       # Does not return, nor raise, while *slice* may still be read: the handler may
       # use its memory for another client next.
-      private def lend(slice : Bytes) : Bool
-        return false unless @connection.lend(@stream, slice)
+      private def lend(slice : Bytes, last : Bool) : Bool
+        return false unless @connection.lend(@stream, slice, last)
         Response.let_others_run
+        # to take turns costs less than to wait with a time limit
+        while @connection.gathering?
+          Response.let_others_run
+        end
         begin
           until @connection.returned?(@stream)
             wait_for_client
@@ -179,6 +184,8 @@ module HTTP2
 
       # The *size* of the body has to be what a handler said, if it did.
       protected def send_end(size : Int64) : Nil
+        # it went with the last of the body
+        return if @stream.ending?
         if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
@@ -251,7 +258,7 @@ module HTTP2
           return if slice.empty?
           @response.send_headers(end_stream: false) unless @response.started?
           return unless @response.body?
-          @response.send_data(slice)
+          @response.send_data(slice, @size + slice.size)
           @size += slice.size
         rescue ex : IO::Error
           @closed = true

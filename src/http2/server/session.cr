@@ -272,9 +272,11 @@ module HTTP2
       private def let_requests_begin : Nil
         GATHERED.times do
           # without the lock: nothing depends on it
-          return unless @coming && !@turn_over
+          break unless @coming && !@turn_over
+          @connection.gathering = true
           Response.let_others_run
         end
+        @connection.gathering = false
       end
 
       private def send(output : Output) : Nil
