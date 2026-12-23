@@ -13,6 +13,11 @@ module HTTP2
       @channel.send(nil) unless @given.swap(true)
     end
 
+    # Whether what it was given for is still to be looked at.
+    def given? : Bool
+      @given.get
+    end
+
     def wait : Nil
       @channel.receive
       @given.set(false)

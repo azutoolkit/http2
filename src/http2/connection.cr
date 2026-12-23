@@ -106,6 +106,8 @@ module HTTP2
     @final_stream : UInt32?
     @preparing_to_leave = false
     @closed = false
+    # Set while nobody waits for `output`.
+    @come_back : (->)?
 
     def initialize(@config : Server::Config = Server::Config.new)
       @mutex = Mutex.new
@@ -777,12 +779,28 @@ module HTTP2
           account(stream) { stream.outgoing.trim }
         end
         @spare.clear
+        wake
       end
-      wake
     end
 
+    # Lets the one who waits for `output` leave: *come_back* is called, once,
+    # when there is something again. False when there is already.
+    def leave_output(&come_back : ->) : Bool
+      @mutex.synchronize do
+        return false if @output.given?
+        @come_back = come_back
+      end
+      true
+    end
+
+    # Called with the lock held.
     private def wake : Nil
-      @output.give
+      if come_back = @come_back
+        @come_back = nil
+        come_back.call
+      else
+        @output.give
+      end
     end
 
     private def sending(&)

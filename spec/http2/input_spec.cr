@@ -54,13 +54,14 @@ describe HTTP2::Server::Input do
   it "takes what there is with one read, and asks for no deadline when it has enough" do
     io = Drip.new(900)
     input = input(io)
-    input.fetch(9) { soon }.should be_true
-    100.times do
+    # the first few bytes come alone, before there is memory for more
+    input.fetch(900) { soon }.should be_true
+    113.times do
       input.take(9).size.should eq(9)
       input.fetch(0) { fail "asked" }.should be_true
     end
-    io.reads.should eq([900])
-    input.empty?.should be_true
+    io.reads.should eq([HTTP2::Server::Memory::FIRST_READ, 1024 - HTTP2::Server::Memory::FIRST_READ])
+    input.size.should eq(7)
   end
 
   it "makes room only for clients that send much, and gives it up" do

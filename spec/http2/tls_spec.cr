@@ -49,7 +49,7 @@ describe HTTP2::Server::Tls do
     socket, connected = tls_pair
     client = connected.receive
     tls = HTTP2::Server::Tls.new(socket)
-    spawn { tls.write(Bytes.new(6)); tls.write(Bytes.new(100_000)); tls.rest; tls.write(Bytes.new(2000)) }
+    spawn { tls.write(Bytes.new(6)); tls.write(Bytes.new(100_000)); tls.rest_writing; tls.write(Bytes.new(2000)) }
     # what the server sent to end the handshake
     client.read_fully(Bytes.new(6))
     # 65,530 bytes in small ones, then the rest

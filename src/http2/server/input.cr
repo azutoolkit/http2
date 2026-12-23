@@ -1,3 +1,4 @@
+require "./memory"
 require "./transport"
 
 module HTTP2
@@ -30,6 +31,12 @@ module HTTP2
       def fetch(count : Int32, & : -> Time::Instant) : Bool
         while @size < count
           deadline = yield
+          if @buffer.empty?
+            @buffer, @size = Memory.after_read(SMALLEST) { |first| @transport.read(first, deadline) }
+            return false if @size == 0
+            @start = 0
+            next
+          end
           make_room(count)
           free = @buffer + @size
           read = @transport.read(free, deadline)
@@ -52,7 +59,9 @@ module HTTP2
 
       # Gives up memory that is only there to be used again.
       def rest : Nil
-        @buffer = Bytes.empty if empty?
+        return unless empty?
+        @buffer = Bytes.empty
+        @start = 0
       end
 
       # Moves what there is to the beginning.
@@ -66,8 +75,7 @@ module HTTP2
       end
 
       private def resize(size : Int32) : Nil
-        # not set to zero: no more is read from it than came
-        buffer = Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
+        buffer = Memory.bytes(size)
         @buffer[@start, @size].copy_to(buffer)
         @buffer = buffer
         @start = 0

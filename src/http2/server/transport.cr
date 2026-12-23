@@ -8,6 +8,13 @@ require "./tls"
   end
 {% end %}
 
+{% if flag?(:linux) || flag?(:darwin) || flag?(:bsd) %}
+  lib LibC
+    HTTP2_MSG_PEEK     = 0x2
+    HTTP2_MSG_DONTWAIT = {{ flag?(:linux) ? 0x40 : 0x80 }}
+  end
+{% end %}
+
 module HTTP2
   class Server
     # The socket of a connection, or whatever else it is made of.
@@ -24,12 +31,43 @@ module HTTP2
         limit_unsent
       end
 
+      # Waits for the first bytes of *socket*, and leaves them there: a socket's
+      # own `peek` would give it a buffer of 32 KB for as long as it is open.
+      def self.peek(socket : Socket, slice : Bytes) : Bytes?
+        {% if flag?(:linux) || flag?(:darwin) || flag?(:bsd) %}
+          loop do
+            count = LibC.recv(socket.fd, slice, slice.size, LibC::HTTP2_MSG_PEEK | LibC::HTTP2_MSG_DONTWAIT)
+            return slice[0, count] if count >= 0
+            raise IO::Error.from_errno("recv", target: socket) unless Errno.value.in?(Errno::EAGAIN, Errno::EWOULDBLOCK, Errno::EINTR)
+            Crystal::EventLoop.current.wait_readable(socket)
+          end
+        {% else %}
+          socket.peek
+        {% end %}
+      end
+
       # From here on, two fibers may use the connection at once.
       def take_over : Nil
         io = @io
         @tls = Tls.new?(io) if io.is_a?(OpenSSL::SSL::Socket)
-        # what is written comes in large pieces already
-        io.sync = true if io.is_a?(IO::Buffered)
+        # what is written comes in large pieces already, and what is read goes to
+        # memory that is given up when the connection is idle
+        {io, socket}.each do |io|
+          next unless io.is_a?(IO::Buffered)
+          io.sync = true
+          io.read_buffering = false
+          Transport.drop_buffers(io) if io.is_a?(Socket)
+        end
+      end
+
+      # The standard library keeps a socket's buffers, 32 KB each, until it is
+      # closed, and has no use for them from here on.
+      protected def self.drop_buffers(io : Socket) : Nil
+        left = io.@in_buffer_rem
+        # what was read already will be read from this
+        pointerof(io.@in_buffer_rem).value = left.empty? ? Bytes.empty : left.dup
+        pointerof(io.@in_buffer).value = Pointer(UInt8).null
+        pointerof(io.@out_buffer).value = Pointer(UInt8).null if io.@out_count == 0
       end
 
       # Many frames are small, and must not wait until the client has
@@ -98,9 +136,15 @@ module HTTP2
         io.flush
       end
 
-      # Gives up memory that is only there to be used again.
-      def rest : Nil
-        @tls.try(&.rest)
+      # Gives up memory that is only there to be used again. For the fiber that
+      # reads.
+      def rest_reading : Nil
+        @tls.try(&.rest_reading)
+      end
+
+      # The same for the fiber that writes.
+      def rest_writing : Nil
+        @tls.try(&.rest_writing)
       end
 
       # Ends the wait of the fiber that reads.

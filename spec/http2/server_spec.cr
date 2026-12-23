@@ -53,6 +53,42 @@ private def allocated(io : IO, client : Client, count : Int32, at_once : Int32) 
   (GC.stats.total_bytes - before).to_i64 // count
 end
 
+# Lets *client* be quiet, twice, and looks at what *server* keeps for it.
+private def check_idle(client : Client, server : HTTP::Server) : Nil
+  client.get("/large").body.size.should eq(1_000_000)
+  session = server.http2_server.@sessions.first
+  io = session.@transport.@io
+  socket = io.is_a?(OpenSSL::SSL::Socket) ? io.@bio.to_reference.io : io
+  2.times do
+    session.@connection.@come_back.should be_nil
+    eventually { session.@connection.@come_back }
+    session.@input.@buffer.size.should eq(0)
+    session.@buffers.@free.should be_empty
+    session.@transport.@tls.try { |tls| tls.@buffer.size.should eq(0) }
+    socket.as(TCPSocket).@in_buffer.null?.should be_true
+    client.get("/version").text.should start_with("HTTP/2")
+  end
+end
+
+# Leaves its mark on about *depth* times 8 KB of the stack.
+@[NoInline]
+private def use_stack(depth : Int32) : Int32
+  room = uninitialized UInt8[8192]
+  room.to_slice.fill(0xAA_u8)
+  depth == 0 ? room[0].to_i : use_stack(depth - 1) + room[1]
+end
+
+private def memory_in_use : Int64
+  GC.collect
+  stats = GC.stats
+  stats.heap_size.to_i64 - stats.free_bytes.to_i64
+end
+
+# How much of the last 256 KB of this fiber's stack is not zero.
+private def used_stack : Int32
+  Bytes.new(Fiber.current.@stack.bottom.as(UInt8*) - 262_144, 262_144).count { |byte| byte != 0 }
+end
+
 describe HTTP2::Server do
   describe "requests and responses" do
     it "reach the handlers of an HTTP::Server" do
@@ -392,6 +428,62 @@ describe HTTP2::Server do
       Math.max(alone, together).should be < 1_850
       theirs.close
       done.receive
+    end
+  end
+
+  describe "an idle connection" do
+    it "has no buffer, and no fiber that writes" do
+      with_server { |address, server| check_idle(connect(address), server) }
+    end
+
+    it "has none over TLS either" do
+      with_tls_server { |address, server| check_idle(Client.new(tls(address, "h2")), server) }
+    end
+
+    it "is told when it ends, and gets what a handler writes late" do
+      late = HTTP::Handler::HandlerProc.new do |context|
+        2.times do
+          context.response.print("part")
+          context.response.flush
+          sleep HTTP2::Server::Session::QUIET_TIME + 200.milliseconds if context.request.path == "/slow"
+        end
+      end
+      with_server(config(&.idle_timeout = 1300.milliseconds), late) do |address|
+        client = connect(address)
+        client.get("/slow").text.should eq("partpart")
+        client.get("/").text.should eq("partpart")
+        goaway_of(client).should eq(Code::NO_ERROR)
+      end
+    end
+
+    it "costs little memory" do
+      with_server do |address, server|
+        request = IO::Memory.new
+        request << HTTP2::PREFACE
+        HTTP2::Frame.write_settings(request, [] of {UInt16, UInt32})
+        HTTP2::Frame.write_headers(request, 1_u32, HTTP2::HPACK::Encoder.new.encode([{":method", "GET"}, {":scheme", "http"}, {":path", "/version"}]), true, 16_384)
+        before = memory_in_use
+        clients = Array.new(200) do
+          TCPSocket.new(address.address, address.port).tap { |client| client.sync = true; client.write(request.to_slice) }
+        end
+        sessions = server.http2_server.@sessions
+        eventually(5.seconds) { sessions.size == 200 && sessions.all? { |session| session.@connection.@come_back } }
+        # the clients' sockets are in it
+        ((memory_in_use - before) // 200).should be < 16_000
+        clients.each(&.close)
+      end
+    end
+  end
+
+  describe "a fiber's stack" do
+    it "goes back to the system where it was used once" do
+      left = Channel(Int32).new
+      spawn do
+        use_stack(20)
+        HTTP2::Server::Memory.trim_stack
+        left.send(used_stack)
+      end
+      left.receive.should be < 16_384
     end
   end
 

@@ -9,8 +9,8 @@ require "./transport"
 
 module HTTP2
   class Server
-    # Serves one connection: a fiber reads, a fiber writes, and each request
-    # has a fiber of its own.
+    # Serves one connection: a fiber reads, a fiber writes while there may be
+    # something to send, and each request has a fiber of its own.
     # :nodoc:
     class Session
       # About how much is written to the socket at once.
@@ -135,22 +135,34 @@ module HTTP2
           raise ConnectionError.new(ErrorCode::INADEQUATE_SECURITY, "TLS version or cipher suite")
         end
 
-        return unless @input.fetch(PREFACE.bytesize) { @started + @config.handshake_timeout }
-        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "invalid connection preface") unless @input.take(PREFACE.bytesize) == PREFACE.to_slice
-
+        return unless read_preface
         until @connection.finished?
-          return unless wait_for_frame
-          deadline = nil
-          return unless @input.fetch(Frame::HEADER_SIZE) { deadline ||= Time.instant + @config.read_timeout }
-          header = Frame::Header.parse(@input.take(Frame::HEADER_SIZE))
-          @connection.check(header)
-          return unless @input.fetch(header.length) { deadline ||= Time.instant + @config.read_timeout }
-
-          if stream = @connection.receive(header, @input.take(header.length))
-            dispatch(stream)
-          end
+          return unless wait_for_frame && read_frame
           @connection.wait_for_room
         end
+      end
+
+      @[NoInline]
+      private def read_preface : Bool
+        return false unless @input.fetch(PREFACE.bytesize) { @started + @config.handshake_timeout }
+        return true if @input.take(PREFACE.bytesize) == PREFACE.to_slice
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "invalid connection preface")
+      end
+
+      # False when the client is gone. Not inlined: what is on the stack during
+      # the wait for the next frame, such as this one, keeps memory in use.
+      @[NoInline]
+      private def read_frame : Bool
+        deadline = nil
+        return false unless @input.fetch(Frame::HEADER_SIZE) { deadline ||= Time.instant + @config.read_timeout }
+        header = Frame::Header.parse(@input.take(Frame::HEADER_SIZE))
+        @connection.check(header)
+        return false unless @input.fetch(header.length) { deadline ||= Time.instant + @config.read_timeout }
+
+        if stream = @connection.receive(header, @input.take(header.length))
+          dispatch(stream)
+        end
+        true
       end
 
       # Waits for the first byte of a frame. False when the connection should end.
@@ -199,7 +211,9 @@ module HTTP2
         @resting = true
         @buffers.clear
         @input.rest
+        @transport.rest_reading
         @connection.rest
+        Memory.trim_stack
       end
 
       # --------------------------------------------------------- writing
@@ -213,11 +227,13 @@ module HTTP2
             @transport.write(buffer.to_slice)
             buffer.clear
           elsif closed
-            break
+            return @written.close
           else
             if @resting
               buffer = IO::Memory.new
-              @transport.rest
+              @transport.rest_writing
+              # an idle connection has no fiber for this
+              return if @connection.leave_output { spawn write }
             end
             @connection.output.wait
           end
@@ -230,14 +246,13 @@ module HTTP2
         Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
         ends(:internal_error)
         give_up
-      ensure
-        @written.close
       end
 
       # Nothing can be sent any more: ends the fibers that wait for it.
       private def give_up : Nil
         @connection.close
         @transport.abort
+        @written.close
       end
 
       # -------------------------------------------------------- handling

@@ -129,7 +129,8 @@ error. Other reasons are logged at the debug level. The logger is `http2.server`
 ## Design
 
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
-tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and one for each request.
+tested without a network. `HTTP2::Server` gives it one fiber that reads, one for each request, and one that writes, which
+ends when the connection is idle and is started again for the next thing to send.
 
 Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
@@ -142,8 +143,17 @@ A response is handed to the system no sooner than it can nearly be sent (`TCP_NO
 urgent one does not wait behind megabytes that are out of reach.
 
 Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
-is given up after a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations
-and takes the time, next to those of another revision.
+is given up after a second of quiet. It never moves to another connection.
+
+What is left of an idle connection is its state, about 4 KB, and one fiber that waits, with a page of stack (4 KB) in use.
+It waits without a buffer: the first bytes that come are read onto the stack, and only then there is memory for more. The
+32 KB that the standard library reads a socket into are only there for HTTP/1. OpenSSL keeps about 15 KB more, though it
+gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets), and the garbage collector does not return memory to
+the system: the server takes about 20 KB for each idle connection in cleartext, 45 KB over TLS. No timer runs for it
+either: `idle_timeout` is a limit on its wait.
+
+`benchmark/run [REVISION]` counts instructions and allocations, takes the time and measures idle connections, next to those
+of another revision.
 
 The defences and the scheduling owe ideas, not code, to four implementations worth reading: Rust's
 [http2](https://docs.rs/http2), [Netty](https://netty.io), [h2o](https://github.com/h2o/h2o) and Go's

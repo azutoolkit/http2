@@ -1,5 +1,6 @@
 require "openssl"
 require "../signal"
+require "./memory"
 
 lib LibCrypto
   {% unless LibCrypto.has_method?(:err_clear_error) %}
@@ -40,6 +41,11 @@ module HTTP2
       EARLY_SIZE   = 65_536
       SMALL_RECORD =   1300
       LARGE_RECORD = 16_384
+
+      # The memory for what comes from the network: at first, and for a client
+      # that sends much.
+      SMALLEST_BUFFER =   2048
+      LARGEST_BUFFER  = 32_768
 
       # How large a record gets (`SSL_set_max_send_fragment`), and from what size
       # on data is split (`SSL_set_split_send_fragment`): lowered with the first,
@@ -93,8 +99,9 @@ module HTTP2
       @io : IO
       @ssl : LibSSL::SSL
       @bio : LibCrypto::Bio*
-      # What came from the network and OpenSSL did not take yet, in the buffer of
-      # the socket: nothing more is read from it while there is any.
+      # What came from the network is read into this: nothing more is, while
+      # OpenSSL did not take all of it.
+      @buffer = Bytes.empty
       @incoming = Bytes.empty
       @ended = false
       # What OpenSSL made for the network, and memory to swap it with while it
@@ -163,8 +170,13 @@ module HTTP2
         end
       end
 
-      # Gives up the memory it keeps to use again. For the fiber that writes.
-      def rest : Nil
+      # Gives up the memory it keeps to use again. For the fiber that reads.
+      def rest_reading : Nil
+        @mutex.synchronize { @buffer = @incoming = Bytes.empty if @incoming.empty? }
+      end
+
+      # The same for the fiber that writes.
+      def rest_writing : Nil
         @mutex.synchronize do
           # TCP begins slowly again after a pause
           @early = EARLY_SIZE
@@ -253,12 +265,17 @@ module HTTP2
       # Waits for more from the network. Only the fiber that reads comes here.
       private def receive : Nil
         return unless @mutex.synchronize { @incoming.empty? }
-        bytes = @io.peek || Bytes.new(4096).try { |buffer| buffer[0, @io.read(buffer)] }
-        # the bytes stay where they are until the next time
-        @io.skip(bytes.size) if @io.is_a?(IO::Buffered)
+        if @buffer.empty?
+          @buffer, count = Memory.after_read(SMALLEST_BUFFER) { |first| @io.read(first) }
+        else
+          count = @io.read(@buffer)
+        end
+        incoming = @buffer[0, count]
+        # there may be more than it can hold
+        @buffer = Memory.bytes(@buffer.size * 2) if count == @buffer.size && 0 < count < LARGEST_BUFFER
         @mutex.synchronize do
-          @incoming = bytes
-          @ended = bytes.empty?
+          @incoming = incoming
+          @ended = count == 0
         end
       end
 
