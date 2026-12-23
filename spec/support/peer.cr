@@ -89,9 +89,18 @@ class Peer
 
   # The frames the server has to send now.
   def output(room = 1_000_000) : Array(Wire)
-    output = HTTP2::Output.new
+    output(room) { }
+  end
+
+  # The same, but yields while the system still reads what was lent.
+  def output(room = 1_000_000, &) : Array(Wire)
+    output = HTTP2::Output.new(takes_pieces: true)
     @connection.take(output, room)
-    io = output.head.rewind
+    yield
+    io = IO::Memory.new
+    output.each { |bytes| io.write(bytes) }
+    @connection.give_back
+    io.rewind
     frames = [] of Wire
     while frame = Wire.read?(io)
       frames << frame
