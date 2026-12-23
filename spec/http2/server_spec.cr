@@ -164,6 +164,8 @@ describe HTTP2::Server do
           client = connect(address, [{4_u16, 10_000_000_u32}])
           client.window_update(0, 10_000_000)
           client.reading = false
+          # or the system lets more and more be on its way
+          client.io.as(TCPSocket).recv_buffer_size = 65_536
           large = client.request("GET", "/large", {"priority" => "i"})
           # as much is on its way as the system takes
           sleep 100.milliseconds
@@ -439,7 +441,8 @@ describe HTTP2::Server do
       server = HTTP2::Server.new(handler)
       ours, theirs = UNIXSocket.pair
       done = Channel(Nil).new
-      spawn { server.serve(ours); done.send(nil) }
+      # as with `HTTP::Server#threads`: more handlers at the very same time need more
+      HTTP2::Server::Lane.run(HTTP2::Server::Lane.first(1)) { server.serve(ours); done.send(nil) }
       client = Client.new(theirs)
       10.times { client.get("/") }
       alone = allocated(theirs, client, 1000, at_once: 1)

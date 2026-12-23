@@ -93,8 +93,23 @@ private class Fuzzer
     when 98      then @peer.connection.prepare_to_leave if @random.rand(10) == 0
     else
       # anything at all
-      @peer.send(@random.rand(0..10).to_u8, @random.rand(256).to_u8, @random.rand(0..@next_id.to_i + 2), @random.random_bytes(@random.rand(0..40))) if @random.rand(5) == 0
+      anything if @random.rand(5) == 0
     end
+  end
+
+  private def anything : Nil
+    type, flags = @random.rand(0..10).to_u8, @random.rand(256).to_u8
+    id = @random.rand(0..@next_id.to_i + 2).to_u32
+    payload = @random.random_bytes(@random.rand(0..40))
+    # by chance it lets the server send more
+    if type == Type::WINDOW_UPDATE && payload.size == 4
+      grown(id, IO::ByteFormat::BigEndian.decode(UInt32, payload) & 0x7fff_ffff)
+    end
+    @peer.send(type, flags, id, payload)
+  end
+
+  private def grown(id : UInt32, increment : Int) : Nil
+    id == 0 ? (@window += increment) : (@windows[id] = @windows.fetch(id, @initial) + increment)
   end
 
   private def on_stream(&) : Nil
@@ -147,11 +162,11 @@ private class Fuzzer
   private def grow : Nil
     increment = @random.rand(1..20_000)
     if @random.next_bool
-      @window += increment
+      grown(0, increment)
       @peer.window_update(0, increment)
     else
       on_stream do |id|
-        @windows[id] = @windows.fetch(id, @initial) + increment
+        grown(id, increment)
         @peer.window_update(id, increment)
       end
     end
@@ -213,27 +228,34 @@ private class Fuzzer
   end
 end
 
+private def fuzz(seed : UInt64) : Fuzzer
+  fuzzer = Fuzzer.new(Random.new(seed))
+  begin
+    fuzzer.run(500)
+  rescue ex
+    puts "FUZZ_SEED=#{seed}"
+    raise ex
+  end
+  fuzzer
+end
+
 describe HTTP2::Connection do
   it "holds its rules whatever the client and the handlers do" do
-    seed = ENV["FUZZ_SEED"]?.try(&.to_u64)
-    span = (ENV["FUZZ_SECONDS"]? || "2").to_f.seconds
-    deadline = Time.instant + span
+    if seed = ENV["FUZZ_SEED"]?
+      next fuzz(seed.to_u64)
+    end
+    deadline = Time.instant + (ENV["FUZZ_SECONDS"]? || "2").to_f.seconds
     requests = returns = 0
     until Time.instant > deadline
-      current = seed || Random.rand(UInt64)
-      fuzzer = Fuzzer.new(Random.new(current))
-      begin
-        fuzzer.run(500)
-      rescue ex
-        puts "FUZZ_SEED=#{current}"
-        raise ex
-      end
+      fuzzer = fuzz(Random.rand(UInt64))
       requests += fuzzer.requests
       returns += fuzzer.returns
-      break if seed
     end
-    next if seed
     requests.should be > 100
     returns.should be > 100
+  end
+
+  it "may send more after a WINDOW_UPDATE that came by chance" do
+    fuzz(9695196216461458593_u64)
   end
 end
