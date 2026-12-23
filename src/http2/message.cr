@@ -84,8 +84,9 @@ module HTTP2
 
     # The fields of a response.
     def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
-      fields = [{":status", status.code.to_s}]
-      # `HTTP::Headers#each` makes an array of every value
+      # what `HTTP::Headers` has to go through them makes an array of every value
+      fields = Array({String, String}).new(headers.@hash.size + 1)
+      fields << {":status", status.code.to_s}
       headers.@hash.each do |key, values|
         name = lowercase(key.name)
         next if CONNECTION_FIELDS.includes?(name)

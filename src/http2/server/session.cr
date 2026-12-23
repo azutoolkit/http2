@@ -221,7 +221,7 @@ module HTTP2
               buffer = IO::Memory.new
               @transport.rest
             end
-            @connection.output.receive
+            @connection.output.wait
           end
         end
       rescue ex : IO::Error | OpenSSL::Error
@@ -255,7 +255,7 @@ module HTTP2
           end
           @running += 1
         end
-        spawn handle(stream)
+        start(stream)
       end
 
       private def dispatch_waiting : Nil
@@ -265,7 +265,11 @@ module HTTP2
             break waiting if waiting.nil? || @connection.open?(waiting)
           end.tap { |found| @running -= 1 unless found }
         end
-        spawn handle(stream) if stream
+        start(stream) if stream
+      end
+
+      private def start(stream : Stream) : Nil
+        spawn handle(stream)
       end
 
       private def handle(stream : Stream) : Nil

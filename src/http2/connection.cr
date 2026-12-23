@@ -25,6 +25,8 @@ module HTTP2
     # Within this round trip, a window of 1 MiB lets more than a gigabit through
     # in a second: a larger one would only take memory.
     NEARBY = 5.milliseconds
+    # The memory of responses that is kept for the next ones.
+    SPARE_MEMORY = 262_144
     # The largest identifier of a stream.
     MAX_STREAM_ID = 0x7fff_ffff_u32
     # WINDOW_UPDATE frames that are useful for each DATA frame sent.
@@ -35,9 +37,9 @@ module HTTP2
     MAX_CONTROL_SIZE = 262_144
 
     # Signalled when there is something to `take`.
-    getter output = Channel(Nil).new(1)
+    getter output = Signal.new
     # Signalled when the control frames were taken.
-    @room = Channel(Nil).new(1)
+    @room = Signal.new
 
     # The header block being received.
     private class Block
@@ -108,6 +110,10 @@ module HTTP2
     def initialize(@config : Server::Config = Server::Config.new)
       @mutex = Mutex.new
       @decoder = HPACK::Decoder.new
+      # What responses had their data in, kept while the connection is in use.
+      @spare = ByteQueue::Spare.new(SPARE_MEMORY)
+      # The header block that is being written, in memory used again.
+      @block_to_send = IO::Memory.new
       @encoder = HPACK::Encoder.new
       @receive_window = Flow::ReceiveWindow.new(Math.max(@config.connection_window_size, Flow::DEFAULT_WINDOW))
       # the client doesn't know this server's settings until it says so
@@ -184,7 +190,7 @@ module HTTP2
     # reads no responses must not fill the memory.
     def wait_for_room : Nil
       until @mutex.synchronize { @closed || @control.size < MAX_CONTROL_SIZE }
-        @room.receive
+        @room.wait
       end
     end
 
@@ -282,7 +288,7 @@ module HTTP2
         raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
       end
 
-      stream = Stream.new(id, Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size))
+      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), ByteQueue.new(@spare))
       stream.request = request
       # a frame is newer than the header, if it came
       early = @early_priorities.delete(id)
@@ -290,7 +296,6 @@ module HTTP2
       if (value = request.headers["Priority"]?) || early
         stream.priority = early || Priority.parse(value) unless forwarded?(request)
       end
-      stream.body = !end_stream
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
       @last_served = id
@@ -410,7 +415,7 @@ module HTTP2
       @settings_acknowledged = true
       @round_trip = Time.instant - @started_at
       @stream_window = @config.stream_window_size
-      @streams.each_value(&.receive_window.resize(@stream_window))
+      @streams.each_value(&.receive_window?.try(&.resize(@stream_window)))
     end
 
     private def receive_reset(header : Frame::Header, payload : Bytes) : Nil
@@ -522,7 +527,7 @@ module HTTP2
       io.write(@control.to_slice)
       @control.clear
       @replies = 0
-      signal(@room)
+      @room.give
     end
 
     # Writes one DATA frame. False when none can be sent.
@@ -597,7 +602,9 @@ module HTTP2
     def respond(stream : Stream, fields : Message::Fields, end_stream : Bool) : Nil
       sending do
         check_open(stream)
-        Frame.write_headers(@control, stream.id, @encoder.encode(fields), end_stream, @peer.max_frame_size)
+        @block_to_send.clear
+        @encoder.encode(@block_to_send, fields)
+        Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
         end_response(stream) if end_stream
       end
     end
@@ -752,7 +759,7 @@ module HTTP2
         @closed = true
         Frame.write_goaway(@control, @final_stream || @last_served, code, reason) unless @final_stream && code.no_error?
         @streams.values.each { |stream| remove(stream, "the connection ended") }
-        signal(@room)
+        @room.give
       end
     end
 
@@ -760,16 +767,18 @@ module HTTP2
     # is woken, as it has some too.
     def rest : Nil
       @mutex.synchronize do
+        @block_to_send = IO::Memory.new
         @streams.each_value do |stream|
           stream.received.trim
           account(stream) { stream.outgoing.trim }
         end
+        @spare.clear
       end
       wake
     end
 
     private def wake : Nil
-      signal(@output)
+      @output.give
     end
 
     private def sending(&)
@@ -779,14 +788,6 @@ module HTTP2
         ensure
           wake
         end
-      end
-    end
-
-    private def signal(channel : Channel(Nil)) : Nil
-      select
-      when channel.send(nil)
-      else
-        # signalled already
       end
     end
 

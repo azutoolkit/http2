@@ -4,11 +4,49 @@ module HTTP2
   # again and again.
   # :nodoc:
   class ByteQueue
+    # The memory of queues that needed it no longer, for the next ones of the
+    # same connection. It never goes to another one, whose client could be sent
+    # what was left in it. Not for more than one fiber at a time.
+    class Spare
+      # Less is cheap to get.
+      SMALLEST = 16_384
+
+      # Keeps no more than *limit* bytes.
+      def initialize(@limit : Int32)
+        @buffers = [] of Bytes
+        @size = 0
+      end
+
+      def take(size : Int32) : Bytes?
+        return if size < SMALLEST
+        return unless index = @buffers.rindex { |buffer| buffer.size == size }
+        @size -= size
+        @buffers.delete_at(index)
+      end
+
+      def give(buffer : Bytes) : Nil
+        return if buffer.size < SMALLEST || @size + buffer.size > @limit
+        @size += buffer.size
+        @buffers.push(buffer)
+      end
+
+      def clear : Nil
+        @buffers = [] of Bytes
+        @size = 0
+      end
+    end
+
+    # One that stays empty, for all who need no other: it is never written to.
+    NONE = ByteQueue.new
+
     getter size = 0
 
     # Used in a circle: what does not fit at its end goes on at its beginning.
     @buffer = Bytes.empty
     @start = 0
+
+    def initialize(@spare : Spare? = nil)
+    end
 
     # The memory one takes that has to hold *size* bytes.
     def self.capacity_for(size : Int32) : Int32
@@ -63,11 +101,12 @@ module HTTP2
 
     # Gives up its memory if it is empty and holds more than *limit*.
     def trim(limit : Int32 = 0) : Nil
-      @buffer = Bytes.empty if @size == 0 && @buffer.size > limit
+      release if @size == 0 && @buffer.size > limit
     end
 
     def clear : Nil
-      @buffer = Bytes.empty
+      return if @buffer.empty?
+      release
       @start = 0
       @size = 0
     end
@@ -75,12 +114,18 @@ module HTTP2
     private def grow(needed : Int32) : Nil
       size = ByteQueue.capacity_for(needed)
       # not set to zero: no more is read from it than was written
-      buffer = Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
+      buffer = @spare.try(&.take(size)) || Bytes.new(GC.malloc_atomic(size).as(UInt8*), size)
       first = peek(@size)
       first.copy_to(buffer)
       @buffer[0, @size - first.size].copy_to(buffer + first.size)
+      release
       @buffer = buffer
       @start = 0
+    end
+
+    private def release : Nil
+      @spare.try(&.give(@buffer))
+      @buffer = Bytes.empty
     end
   end
 end

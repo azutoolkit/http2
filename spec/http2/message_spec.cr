@@ -104,8 +104,7 @@ describe HTTP2::Message do
     HTTP2::Message.response(HTTP::Status::OK, headers)
     before = GC.stats.total_bytes
     100.times { HTTP2::Message.response(HTTP::Status::OK, headers) }
-    # the list grows as fields are added
-    ((GC.stats.total_bytes - before) // 100).should be < 2000
+    ((GC.stats.total_bytes - before) // 100).should be < 1000
   end
 
   it "makes lowercase response fields without those of a connection" do

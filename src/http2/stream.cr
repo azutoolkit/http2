@@ -3,6 +3,7 @@ require "./error"
 require "./flow"
 require "./message"
 require "./priority"
+require "./signal"
 
 module HTTP2
   # One request and its response, as the connection sees them. The
@@ -46,21 +47,18 @@ module HTTP2
     getter id : UInt32
     property state : State = State::Open
     property! request : Message::Request
-    # Whether the header section left the stream open for a body. The state
-    # can't tell: the body may have come, whole, before the handler asks.
-    property? body = false
-
     # When its response is sent, among others.
     property priority = Priority.new
 
     # What came and was not read, and what the client may still send.
-    getter received = ByteQueue.new
-    getter receive_window : Flow::ReceiveWindow
+    # Without a body, that is nothing and no window.
+    getter received : ByteQueue = ByteQueue::NONE
+    getter! receive_window : Flow::ReceiveWindow
     # The size of the body so far, to compare with content-length.
     property received_size = 0_u64
 
     # What the response has and the client did not get.
-    getter outgoing = ByteQueue.new
+    getter outgoing : ByteQueue
     getter send_window : Flow::SendWindow
     # Whether the handler found nothing to read since its window last grew.
     property? waited = false
@@ -79,42 +77,35 @@ module HTTP2
     # Why the stream can't be read or written any more.
     property failure : String?
 
-    @readable = Channel(Nil).new(1)
-    @writable = Channel(Nil).new(1)
+    @readable : Signal?
+    @writable = Signal.new
 
-    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow, @send_window : Flow::SendWindow)
+    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow?, @send_window : Flow::SendWindow, @outgoing = ByteQueue.new)
+      return unless @receive_window
+      @received = ByteQueue.new
+      @readable = Signal.new
+    end
+
+    # Whether the header section left the stream open for a body. The state
+    # can't tell: the body may have come, whole, before the handler asks.
+    def body? : Bool
+      !@receive_window.nil?
     end
 
     def notify_readable : Nil
-      signal(@readable)
+      @readable.try(&.give)
     end
 
     def notify_writable : Nil
-      signal(@writable)
+      @writable.give
     end
 
     def wait_readable(timeout : Time::Span) : Nil
-      wait(@readable, timeout, "read")
+      @readable.try(&.wait(timeout, "read timed out"))
     end
 
     def wait_writable(timeout : Time::Span) : Nil
-      wait(@writable, timeout, "write")
-    end
-
-    private def signal(channel : Channel(Nil)) : Nil
-      select
-      when channel.send(nil)
-      else
-        # one is waiting to be seen already
-      end
-    end
-
-    private def wait(channel : Channel(Nil), timeout : Time::Span, operation : String) : Nil
-      select
-      when channel.receive
-      when timeout(timeout)
-        raise IO::TimeoutError.new("#{operation} timed out")
-      end
+      @writable.wait(timeout, "write timed out")
     end
   end
 end

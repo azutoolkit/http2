@@ -1,0 +1,31 @@
+module HTTP2
+  # Tells the one fiber that waits for it that something changed. It is kept
+  # until then, and no more than once. What changed is to be looked at after the
+  # wait, under a lock that was held during the change.
+  # :nodoc:
+  class Signal
+    @channel = Channel(Nil).new(1)
+    # Whether it was given and not taken yet.
+    @given = Atomic(Bool).new(false)
+
+    # Never waits: the channel is empty when it was not given.
+    def give : Nil
+      @channel.send(nil) unless @given.swap(true)
+    end
+
+    def wait : Nil
+      @channel.receive
+      @given.set(false)
+    end
+
+    # Raises `IO::TimeoutError` with *message* when it takes too long.
+    def wait(timeout : Time::Span, message : String) : Nil
+      select
+      when @channel.receive
+        @given.set(false)
+      when timeout(timeout)
+        raise IO::TimeoutError.new(message)
+      end
+    end
+  end
+end

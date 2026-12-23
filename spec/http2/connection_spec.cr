@@ -379,6 +379,27 @@ describe HTTP2::Connection do
       after.call(50.milliseconds, 300_000, false).should eq(70_000)
     end
 
+    it "makes little for a request and its response" do
+      peer = Peer.ready
+      peer.window_update(0, 10_000_000)
+      body, output = Bytes.new(40_000), IO::Memory.new
+      serve = ->(id : Int32) do
+        stream = peer.request!(id)
+        peer.respond(stream, end_stream: false)
+        peer.connection.write(stream, body)
+        peer.connection.finish(stream)
+        output.clear
+        peer.connection.take(output, 100_000)
+      end
+      10.times { |i| serve.call(2 * i + 1) }
+      before = GC.stats.total_bytes
+      100.times { |i| serve.call(2 * i + 21) }
+      ((GC.stats.total_bytes - before) // 100).should be < 5_000
+      # after a pause nothing is kept
+      peer.connection.rest
+      peer.connection.@spare.take(65_536).should be_nil
+    end
+
     it "takes turns between streams" do
       peer = Peer.ready
       streams = [peer.request!(1), peer.request!(3), peer.request!(5)]

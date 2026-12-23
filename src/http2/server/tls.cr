@@ -1,4 +1,5 @@
 require "openssl"
+require "../signal"
 
 lib LibCrypto
   {% unless LibCrypto.has_method?(:err_clear_error) %}
@@ -106,7 +107,7 @@ module HTTP2
       # What is left to send in small records.
       @early = EARLY_SIZE
       @record_size = LARGE_RECORD
-      @fed = Channel(Nil).new(1)
+      @fed = Signal.new
       @finished = false
 
       # Nil for a socket that can't be taken over, as the kernel does its
@@ -230,11 +231,7 @@ module HTTP2
       private def feed_writer : Nil
         return unless @starved
         @starved = false
-        select
-        when @fed.send(nil)
-        else
-          # signalled already
-        end
+        @fed.give
       end
 
       # OpenSSL reads. Returns -1 when there is nothing yet.
@@ -266,11 +263,7 @@ module HTTP2
       end
 
       private def wait_for_client : Nil
-        select
-        when @fed.receive
-        when timeout(@socket.write_timeout || 30.seconds)
-          raise IO::TimeoutError.new("Write timed out")
-        end
+        @fed.wait(@socket.write_timeout || 30.seconds, "Write timed out")
       end
     end
   end

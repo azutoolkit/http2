@@ -5,12 +5,25 @@ module HTTP2
   class Server
     # The standard library's response, sent on a stream.
     class Response < HTTP::Server::Response
+      # The standard library's response wants an `IO` to write HTTP/1.1 to.
+      private class Nowhere < IO
+        def read(slice : Bytes) : NoReturn
+          raise IO::Error.new("not an HTTP/1.1 connection")
+        end
+
+        def write(slice : Bytes) : NoReturn
+          raise IO::Error.new("not an HTTP/1.1 connection")
+        end
+      end
+
+      private NOWHERE = Nowhere.new
+
       @stream_output : Output
 
       # :nodoc:
       def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace, @buffers : Buffers)
         @stream_output = uninitialized Output
-        super(IO::Memory.new(0), "HTTP/2.0")
+        super(NOWHERE, "HTTP/2.0")
         @output = @stream_output = Output.new(self)
       end
 

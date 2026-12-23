@@ -25,7 +25,7 @@ module HTTP2::HPACK
     # Raises `Error` when it is not a valid header block; the connection is lost.
     def decode(block : Bytes, max_size : Int32 = Int32::MAX) : Block
       reader = Reader.new(block)
-      fields = [] of {String, String}
+      fields = Array({String, String}).new(12)
       size = 0_i64
       started = false
 
