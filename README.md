@@ -58,8 +58,8 @@ threads mostly take turns.
 
 All threads get their memory from one garbage collector, which Crystal lets work on every core at once. That suits programs
 with much memory in use. Threads that answer small requests need little else than small pieces of it, and wait for each
-other there: two serve 1.3 times as many as one, but four serve fewer than one. A server with more threads than two should
-have this line:
+other there: two serve 1.3 times as many as one, but four serve fewer than one. This line helps a server with more threads
+than two:
 
 ```crystal
 require "http2/busy_server"
@@ -70,6 +70,9 @@ it, 2.4 times as many with 100 requests at once, and 1.1 times as many of 100 KB
 price: the program starts with up to 64 MB more, and as only one thread collects, everything stands still for longer
 each time. That took 1.7 ms instead of 0.9 with 6 MB in use, 16 instead of 5 with 50 MB, and 136 instead of 40 with 400 MB.
 The environment variables `GC_MARKERS` (threads that collect) and `GC_INITIAL_HEAP_SIZE` count for more than the line.
+
+Measure your own program with and without it. Where the threads wait for something else, for example one log that all of
+them write to, it brings nothing, or makes things slower.
 
 To use all cores for small responses, start several processes that share a port
 (`server.bind_tls(host, port, context, reuse_port: true)`). They share nothing: four with one thread each served 1.5 times
