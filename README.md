@@ -171,8 +171,8 @@ gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets). No timer 
 its wait.
 
 The garbage collector keeps what was used once for the next time, and does not run while nothing happens. So the server
-takes 20 to 30 KB for each idle connection in cleartext, and 40 to 60 KB over TLS. `HTTP2::Server.give_memory_back` returns
-what is not in use to the system: with 2000 idle connections, 27 KB each became 15 KB, and 61 KB became 35 KB over TLS. It
+takes 20 to 30 KB for each idle connection in cleartext, and about 60 KB over TLS. `HTTP2::Server.give_memory_back` returns
+what is not in use to the system: with 2000 idle connections, 22 KB each became 15 KB, and 64 KB became 37 KB over TLS. It
 stops the server for a moment, a few times: 10 to 20 ms for 1000 connections. So call it when there is nothing to do, for
 example after a peak, not regularly.
 
