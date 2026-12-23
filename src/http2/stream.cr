@@ -81,6 +81,8 @@ module HTTP2
     property data_sent_seen = 0_u64
     # The response ends after `outgoing` and `lent`.
     property? ending = false
+    # Its handler wrote the end and does not wait for the client any more.
+    property? left = false
     # The patience left with the client that takes it: made for the first wait,
     # most responses never do. And when a finished one was last looked at.
     property pace : Pace?
