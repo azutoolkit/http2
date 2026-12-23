@@ -19,7 +19,7 @@ module HTTP2
     # example after many clients came at once: the garbage collector keeps it
     # for later, and has no reason to run in a server with nothing to do.
     #
-    # Everything stands still while it collects: a few times, for about 10
+    # Everything stands still while it collects: a few times, for 10 to 20
     # milliseconds with 1000 connections. In between, requests are served. So it
     # is for a quiet moment, not for every one.
     def self.give_memory_back : Nil

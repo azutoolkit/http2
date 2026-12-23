@@ -55,7 +55,7 @@ thread waiting.
 
 Resizing the default execution context instead hardly helps, for HTTP/1.1 no more than here: as of Crystal 1.22, its
 threads mostly take turns. Several processes that share a port
-(`server.bind_tls(host, port, context, reuse_port: true)`) are faster still, as they share no garbage collector.
+(`server.bind_tls(host, port, context, reuse_port: true)`) were faster still when measured, and share nothing.
 
 ### The order of responses
 
@@ -173,7 +173,7 @@ its wait.
 The garbage collector keeps what was used once for the next time, and does not run while nothing happens. So the server
 takes 20 to 30 KB for each idle connection in cleartext, and 40 to 60 KB over TLS. `HTTP2::Server.give_memory_back` returns
 what is not in use to the system: with 2000 idle connections, 27 KB each became 15 KB, and 61 KB became 35 KB over TLS. It
-stops the server for a moment, a few times: about 10 ms for 1000 connections. So call it when there is nothing to do, for
+stops the server for a moment, a few times: 10 to 20 ms for 1000 connections. So call it when there is nothing to do, for
 example after a peak, not regularly.
 
 `benchmark/run [REVISION]` counts instructions and allocations, takes the time and measures idle connections, next to those
