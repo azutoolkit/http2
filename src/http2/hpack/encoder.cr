@@ -13,25 +13,26 @@ module HTTP2::HPACK
     MAX_TABLE_SIZE = 4096
 
     # What there is to know about a name before its value is looked at. *index*
-    # is its place in the static table or 0; *valued* says that the table has it
-    # with a value too.
-    private record Known, index = 0, valued = false, sensitive = false, volatile = false
+    # is its place in the static table or 0, *values* what it has there and
+    # where: seven at most.
+    private record Known, index = 0, values = [] of {String, Int32}, sensitive = false, volatile = false
 
     private ORDINARY = Known.new
     private KNOWN    = known(SENSITIVE, VOLATILE)
 
     protected def self.known(sensitive : Set(String), volatile : Set(String)) : Hash(String, Known)
-      valued = STATIC_TABLE.compact_map { |name, value| name unless value.empty? }.to_set
+      values = STATIC_TABLE.each_with_index(1).to_a.group_by(&.[0][0])
       (STATIC_NAMES.keys.to_set | sensitive | volatile).to_h do |name|
-        {name, Known.new(STATIC_NAMES.fetch(name, 0), valued.includes?(name), sensitive.includes?(name), volatile.includes?(name))}
+        found = values.fetch(name) { [] of { {String, String}, Int32 } }.map { |field, index| {field[1], index} }
+        {name, Known.new(STATIC_NAMES.fetch(name, 0), found, sensitive.includes?(name), volatile.includes?(name))}
       end
     end
 
     getter table : DynamicTable
 
     @known : Hash(String, Known)
-    # Where fields and names are in the table: the value of
-    # `DynamicTable#inserted` once they were added.
+    # Where fields and names were last added to the table: the value of
+    # `DynamicTable#inserted` after that.
     @fields = {} of {String, String} => Int64
     @names = {} of String => Int64
     # Table sizes to announce in the next block: the smallest since the last
@@ -69,14 +70,18 @@ module HTTP2::HPACK
     end
 
     private def field(io : IO, name : String, value : String) : Nil
-      known = @known[name]? || ORDINARY
-      if index = find(known, name, value)
-        HPACK.write_integer(io, 0x80_u8, 7, index)
-        return
+      # most fields have the value they had the last time
+      latest = position(@names[name]?)
+      if latest && @table[latest - STATIC_TABLE.size - 1]?.try(&.[1]) == value
+        return HPACK.write_integer(io, 0x80_u8, 7, latest)
       end
 
-      index = known.index
-      index = position(@names[name]?) || 0 if index == 0
+      known = @known[name]? || ORDINARY
+      if index = find(known, name, value, latest)
+        return HPACK.write_integer(io, 0x80_u8, 7, index)
+      end
+
+      index = known.index > 0 ? known.index : latest || 0
       if known.sensitive
         HPACK.write_integer(io, 0x10_u8, 4, index)
       elsif known.volatile || HPACK.field_size(name, value) > @table.max_size
@@ -89,14 +94,12 @@ module HTTP2::HPACK
       string(io, value)
     end
 
-    # The index of a field that is in one of the tables, value and all.
-    private def find(known : Known, name : String, value : String) : Int32?
+    # The index of a field that is in one of the tables, value and all. None of
+    # its name is in the dynamic one if there is no *latest*.
+    private def find(known : Known, name : String, value : String, latest : Int32?) : Int32?
       return if known.sensitive
-      if known.index > 0 && (known.valued || value.empty?) && (index = STATIC_FIELDS[{name, value}]?)
-        return index
-      end
-      # a volatile one is never added
-      position(@fields[{name, value}]?) unless known.volatile
+      known.values.each { |static, index| return index if static == value }
+      position(@fields[{name, value}]?) if latest
     end
 
     private def remember(name : String, value : String) : Nil

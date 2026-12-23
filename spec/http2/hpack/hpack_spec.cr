@@ -161,6 +161,13 @@ describe HTTP2::HPACK do
   end
 
   describe HTTP2::HPACK::Encoder do
+    it "finds a field though another with its name was added after it" do
+      fields = [{"x-a", "1"}, {"x-a", "2"}, {"server", "3"}, {"server", "4"}]
+      encoder = HPACK::Encoder.new
+      encoder.encode(fields)
+      encoder.encode(fields).should eq(Bytes[0x80 | 65, 0x80 | 64, 0x80 | 63, 0x80 | 62])
+    end
+
     it "never indexes sensitive fields, and says so" do
       encoder = HPACK::Encoder.new(huffman: false)
       block = encoder.encode([{"set-cookie", "a=b"}, {"authorization", "x"}])
