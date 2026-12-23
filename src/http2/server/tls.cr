@@ -31,6 +31,21 @@ module HTTP2
       # Both sides said that they send no more.
       private SHUT = 3
 
+      # The client can only use a record once all of it is there. TCP begins
+      # slowly, with some 14 KB until the client has answered, so that a large
+      # record takes a round trip more than its first bytes. Until this much was
+      # sent, a record fits in one packet; then its size is that of a frame,
+      # which costs less.
+      EARLY_SIZE   = 65_536
+      SMALL_RECORD =   1300
+      LARGE_RECORD = 16_384
+
+      # How large a record gets (`SSL_set_max_send_fragment`), and from what size
+      # on data is split (`SSL_set_split_send_fragment`): lowered with the first,
+      # but not raised with it.
+      private SET_MAX_SEND_FRAGMENT   =  52
+      private SET_SPLIT_SEND_FRAGMENT = 125
+
       # OpenSSL's way to the bytes in memory.
       private METHOD = begin
         type = LibCrypto.BIO_get_new_index
@@ -88,6 +103,9 @@ module HTTP2
       # Whether a write waits for something the client has to send, and the
       # signal that it may try again.
       @starved = false
+      # What is left to send in small records.
+      @early = EARLY_SIZE
+      @record_size = LARGE_RECORD
       @fed = Channel(Nil).new(1)
       @finished = false
 
@@ -147,6 +165,8 @@ module HTTP2
       # Gives up the memory it keeps to use again. For the fiber that writes.
       def rest : Nil
         @mutex.synchronize do
+          # TCP begins slowly again after a pause
+          @early = EARLY_SIZE
           @outgoing = IO::Memory.new if @outgoing.size == 0
           @spare = IO::Memory.new
         end
@@ -187,12 +207,24 @@ module HTTP2
       # Nil when OpenSSL has to read something first.
       private def encrypt(slice : Bytes) : Int32?
         raise IO::Error.new("Closed stream") if @finished
+        slice = slice[0, Math.min(slice.size, @early)] if @early > 0
+        self.record_size = @early > 0 ? SMALL_RECORD : LARGE_RECORD
         LibCrypto.err_clear_error
         count = LibSSL.ssl_write(@ssl, slice.to_unsafe, slice.size)
-        return count if count > 0
+        if count > 0
+          @early -= count if @early > 0
+          return count
+        end
         raise OpenSSL::SSL::Error.new(@ssl, count, "SSL_write") if @ended || !LibSSL.ssl_get_error(@ssl, count).want_read?
         @starved = true
         nil
+      end
+
+      private def record_size=(size : Int32) : Nil
+        return if size == @record_size
+        @record_size = size
+        LibSSL.ssl_ctrl(@ssl, SET_MAX_SEND_FRAGMENT, size, nil)
+        LibSSL.ssl_ctrl(@ssl, SET_SPLIT_SEND_FRAGMENT, size, nil)
       end
 
       private def feed_writer : Nil

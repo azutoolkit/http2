@@ -127,6 +127,9 @@ Those fibers may run on several threads. OpenSSL does not allow two calls at onc
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
 kernel does the encryption (`SSL_OP_ENABLE_KTLS`, off by default): keep the server on one thread then.
 
+Over TLS, the first 64 KB of a connection, and of what comes after a pause, go out in records of the size of a packet. A
+client can use the first of them at once, while a large record would keep it waiting for a round trip more.
+
 A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
 urgent one does not wait behind megabytes that are out of reach.
 
