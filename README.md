@@ -173,6 +173,11 @@ Those fibers may run on several threads. OpenSSL does not allow two calls at onc
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
 kernel does the encryption (`SSL_OP_ENABLE_KTLS`, off by default): keep the server on one thread then.
 
+A client that closes only its half of the connection still gets the answers to all it asked for, however long the handlers
+take, and then the connection ends. What can't be completed is reset: a request whose body did not come whole, and a
+response larger than the client's windows, which will not open any more. A client that is gone looks the same at first.
+Its connection ends when a write fails, and the PING sent after each `stall_timeout` makes sure that one does.
+
 Over TLS, the first 64 KB of a connection, and of what comes after a pause, go out in records of the size of a packet. A
 client can use the first of them at once, while a large record would keep it waiting for a round trip more.
 

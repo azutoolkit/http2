@@ -48,7 +48,8 @@ module HTTP2
       # Time a handler waits for the client: for more of a request body, or for
       # room to send more of the response. Also how long the connection may be
       # silent with requests in flight before the client is asked if it is
-      # still there.
+      # still there. One that said it sends nothing more can't answer: it is asked
+      # until its requests are served or a write fails.
       property stall_timeout : Time::Span = 30.seconds
 
       # Bytes a second a client must send of a request body a handler waits for,

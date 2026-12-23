@@ -836,6 +836,55 @@ describe HTTP2::Connection do
       peer.connection.wait_for_room.should be_false
     end
 
+    it "comes after the last response when the client sends nothing more" do
+      peer = Peer.ready
+      whole, half = peer.request!(1), peer.request!(3, Peer::POST, end_stream: false)
+      peer.data(3, "part")
+      peer.connection.receive_end
+      # the rest of it can't come
+      peer.said.should eq(["RST_STREAM 3 CANCEL"])
+      expect_raises(IO::Error) { peer.connection.read(half, Bytes.new(10)) }
+
+      peer.connection.finished?.should be_false
+      peer.connection.wait_until_finished(1.millisecond).should be_false
+      finished = Channel(Bool).new
+      spawn { finished.send(peer.connection.wait_until_finished(5.seconds)) }
+      Fiber.yield
+      peer.respond(whole, end_stream: true)
+      finished.receive.should be_true
+      peer.connection.finished?.should be_true
+      peer.connection.close
+      peer.said.should eq(["HEADERS 1 END", "GOAWAY 0 NO_ERROR"])
+    end
+
+    it "does not wait for windows that can't grow any more" do
+      peer = Peer.ready
+      peer.settings({4, 10})
+      waiting, first, second = peer.request!(1), peer.request!(3), peer.request!(5)
+      peer.respond(waiting)
+      peer.connection.write(waiting, Bytes.new(11))
+      peer.said.should eq(["SETTINGS ACK", "HEADERS 1", "DATA 1 10"])
+      peer.connection.receive_end
+      peer.said.should eq(["RST_STREAM 1 CANCEL"])
+      expect_raises(IO::Error) { peer.connection.write(waiting, Bytes.new(1)) }
+
+      # what fits is sent
+      peer.respond(first)
+      peer.connection.write(first, Bytes.new(10))
+      peer.connection.finish(first)
+      peer.said.should eq(["HEADERS 3", "DATA 3 10 END"])
+
+      peer.respond(second)
+      peer.connection.write(second, Bytes.new(10))
+      peer.said.should eq(["HEADERS 5", "DATA 5 10"])
+      peer.connection.output.wait if peer.connection.output.given?
+      peer.connection.write(second, Bytes.new(1))
+      # who sends has to hear of it, though there is nothing to send
+      peer.connection.output.given?.should be_true
+      peer.said.should eq(["RST_STREAM 5 CANCEL"])
+      peer.connection.finished?.should be_true
+    end
+
     it "is noticed when a PING gets no answer" do
       peer = Peer.ready
       peer.connection.ping.should be_true

@@ -47,7 +47,8 @@ module HTTP2
     # Whether the one who takes lets requests begin first. For those who wait for
     # it, and may know it late: without the lock.
     property? gathering = false
-    # Signalled when the control frames were taken.
+    # Signalled when the control frames were taken, and when the last request was
+    # served of a client that sends nothing more.
     @room = Signal.new
 
     # The header block being received.
@@ -89,6 +90,8 @@ module HTTP2
     @peer = PeerSettings.new
     @peer_ready = false
     @peer_leaving = false
+    # Whether the client sends nothing more, so that no window will grow.
+    @peer_ended = false
     @settings_acknowledged = false
     @block : Block?
     @empty_data_frames = 0
@@ -171,13 +174,14 @@ module HTTP2
       @mutex.synchronize { @closed }
     end
 
-    # Whether one side is leaving and the last request was served.
+    # Whether one side is leaving, or the client sends nothing more, and the last
+    # request was served.
     def finished? : Bool
       @mutex.synchronize { over? }
     end
 
     private def over? : Bool
-      @closed || ((@peer_leaving || !@final_stream.nil?) && @streams.empty?)
+      @closed || ((@peer_leaving || @peer_ended || !@final_stream.nil?) && @streams.empty?)
     end
 
     # ------------------------------------------------------ from the client
@@ -214,6 +218,27 @@ module HTTP2
         end
         @room.wait
       end
+    end
+
+    # The client sends nothing more, but may still read. Requests that are not
+    # whole never will be: they are cut short. The others are served.
+    def receive_end : Nil
+      sending do
+        @peer_ended = true
+        @streams.values.each { |stream| cut_short(stream, ErrorCode::CANCEL) if stream.state.receiving? }
+      end
+    end
+
+    # After `receive_end`, waits until the last request is served, for *timeout* at
+    # most. Whether it was.
+    def wait_until_finished(timeout : Time::Span) : Bool
+      deadline = Time.instant + timeout
+      until finished?
+        left = deadline - Time.instant
+        return false unless left.positive?
+        @room.wait?(left)
+      end
+      true
     end
 
     private def process(header : Frame::Header, payload : Bytes) : Stream?
@@ -554,7 +579,8 @@ module HTTP2
       @mutex.synchronize do
         loop do
           take_control(output)
-          break if output.size >= room || !take_data(output)
+          break if output.size >= room
+          break unless take_data(output) || (@peer_ended && cut_stuck)
         end
         @closed
       end
@@ -602,6 +628,14 @@ module HTTP2
       false
     end
 
+    # Cuts short what waits for a window, when none will grow any more. For when
+    # nothing else can be sent. False when there is nothing.
+    private def cut_stuck : Bool
+      stuck = @streams.values.select { |stream| stream.pending > 0 }
+      stuck.each { |stream| cut_short(stream, ErrorCode::CANCEL) }
+      !stuck.empty?
+    end
+
     private def send_data(output : Output, stream : Stream, size : Int32) : Nil
       last = stream.ending? && size == stream.pending
       Frame::Header.new(size, Frame::Type::DATA, last ? Frame::Flag::END_STREAM : Frame::Flag::NONE, stream.id).write(output.head)
@@ -633,8 +667,10 @@ module HTTP2
       return if stream.queued? || !stream.state.sending?
       if stream.pending == 0
         return unless stream.ending?
-      else
-        return unless stream.send_window.available > 0
+      elsif stream.send_window.available <= 0
+        # see `cut_stuck`
+        wake if @peer_ended
+        return
       end
       stream.queued = true
       @ready.push(stream, first)
@@ -879,6 +915,12 @@ module HTTP2
       end
     end
 
+    # The same without an answer to expect: a client that is gone, and did not
+    # only end its side, makes the next write fail after this one.
+    def probe : Nil
+      sending { send_ping }
+    end
+
     def ping_answered? : Bool
       @mutex.synchronize { @pings == @pings_answered }
     end
@@ -997,7 +1039,11 @@ module HTTP2
     private def remove(stream : Stream, failure : String?) : Nil
       return unless @streams.delete(stream.id)
       @finished -= 1 if stream.left?
-      @idle_since = Time.instant if @streams.empty?
+      if @streams.empty?
+        @idle_since = Time.instant
+        # see `wait_until_finished`
+        @room.give if @peer_ended
+      end
       @ready.delete(stream) if stream.queued?
       stream.queued = false
       stream.state = Stream::State::Closed

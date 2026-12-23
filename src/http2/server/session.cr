@@ -78,6 +78,7 @@ module HTTP2
         begin
           read
           ends(:client_left)
+          serve_the_rest
         rescue ex : ConnectionError
           Log.debug { "HTTP/2 connection error: #{ex.code}: #{ex.message}" }
           @counters.flood(@remote_address, ex.message) if ends(ex.code.enhance_your_calm? ? Ending::Flood : Ending::ProtocolError).flood?
@@ -97,6 +98,16 @@ module HTTP2
         @counters.ended(ends(:internal_error))
         @connection.close
         @done.close
+      end
+
+      # The client sends nothing more. It may still read, as TCP ends each direction
+      # by itself, and gets the answers to all it asked for. One that is gone looks
+      # just the same until something is sent to it.
+      private def serve_the_rest : Nil
+        @connection.receive_end
+        until @connection.wait_until_finished(@config.stall_timeout)
+          @connection.probe
+        end
       end
 
       # Notes why the connection ends, unless there was a reason already, which
@@ -225,6 +236,8 @@ module HTTP2
             # the client may just be waiting for its response, or be gone
             unless @connection.ping
               ends(:timeout)
+              # it won't read what its handlers have to say
+              @connection.close
               return false
             end
           end
