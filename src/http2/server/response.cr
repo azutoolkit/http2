@@ -19,9 +19,11 @@ module HTTP2
       private NOWHERE = Nowhere.new
 
       @stream_output : Output
+      # Made for the first wait: most responses never do.
+      @pace : Pace?
 
       # :nodoc:
-      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace, @buffers : Buffers)
+      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @config : Config, @buffers : Buffers)
         @stream_output = uninitialized Output
         super(NOWHERE, "HTTP/2.0")
         @output = @stream_output = Output.new(self)
@@ -92,12 +94,15 @@ module HTTP2
       end
 
       private def wait_for_client : Nil
-        @pace.moved(@connection.progress(@stream))
-        @pace.wait { |left| @stream.wait_writable(left) }
-      rescue ex : IO::TimeoutError
-        # it may have waited for its turn
-        @pace.moved(@connection.progress(@stream))
-        raise ex if @pace.over?
+        pace = @pace ||= @config.pace
+        pace.moved(@connection.progress(@stream))
+        begin
+          pace.wait { |left| @stream.wait_writable(left) }
+        rescue ex : IO::TimeoutError
+          # it may have waited for its turn
+          pace.moved(@connection.progress(@stream))
+          raise ex if pace.over?
+        end
       end
 
       # HEAD, 204 and 304 have none, whatever the handler writes.

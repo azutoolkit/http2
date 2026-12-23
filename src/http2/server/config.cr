@@ -1,3 +1,5 @@
+require "../pace"
+
 module HTTP2
   class Server
     # What a server allows its clients. The defaults are safe for a server
@@ -82,6 +84,11 @@ module HTTP2
       # Whether to refuse TLS connections RFC 9113, section 9.2, calls inadequate:
       # below TLS 1.2, or with a cipher suite of its appendix A.
       property? require_adequate_tls : Bool = true
+
+      # The patience of these limits with one client.
+      protected def pace : Pace
+        Pace.new(@stall_timeout, @min_transfer_rate)
+      end
     end
   end
 end
