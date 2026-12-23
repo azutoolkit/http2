@@ -53,6 +53,10 @@ module HTTP2
     # than what the client says, before or after.
     property own_priority : String?
 
+    # Whether a proxy sent it, maybe for one of several clients. The headers of
+    # `request` are the handler's, who may change them.
+    property? forwarded = false
+
     # What came and was not read, and what the client may still send.
     # Without a body, that is nothing and no window.
     getter received : ByteQueue = ByteQueue::NONE

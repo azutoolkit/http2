@@ -526,6 +526,17 @@ describe HTTP2::Connection do
       end
     end
 
+    it "are taken or not whatever the handler does to the headers" do
+      peer = Peer.ready
+      own = peer.request!(1, Peer::GET)
+      own.request.headers["Via"] = "a"
+      forwarded = peer.request!(3, Peer::GET + [{"via", "a"}])
+      forwarded.request.headers.clear
+      {1, 3}.each { |id| peer.priority_update(id, "u=1") }
+      own.priority.urgency.should eq(1)
+      forwarded.priority.urgency.should eq(3)
+    end
+
     it "change with PRIORITY_UPDATE, which may come before the request" do
       peer = Peer.ready
       peer.priority_update(5, "u=0")

@@ -57,7 +57,7 @@ module HTTP2
     # A request with one of these came through a proxy, whose connection may
     # carry several clients: none may have its responses sent before the others'
     # (RFC 9218, section 13.1).
-    FORWARDED = {"Via", "Forwarded", "X-Forwarded-For"}
+    FORWARDED = {"via", "forwarded", "x-forwarded-for"}
 
     @streams = {} of UInt32 => Stream
     @idle_since : Time::Instant = Time.instant
@@ -288,11 +288,12 @@ module HTTP2
 
       stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), ByteQueue.new(@spare))
       stream.request = request
+      stream.forwarded = block.fields.any? { |name, _| FORWARDED.includes?(name) }
       # a frame is newer than the header, if it came
       early = @early_priorities.delete(id)
       @early_priorities.reject! { |other, _| other < id } unless @early_priorities.empty?
       if (value = request.headers["Priority"]?) || early
-        stream.priority = early || Priority.parse(value) unless forwarded?(request)
+        stream.priority = early || Priority.parse(value) unless stream.forwarded?
       end
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
@@ -467,15 +468,11 @@ module HTTP2
 
       priority = Priority.parse(frame.value)
       if stream = @streams[id]?
-        return if forwarded?(stream.request)
+        return if stream.forwarded?
         prioritize(stream, priority)
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
-    end
-
-    private def forwarded?(request : Message::Request) : Bool
-      FORWARDED.any? { |name| request.headers.has_key?(name) }
     end
 
     # A frame for a stream that is not open. Those a client may send before it

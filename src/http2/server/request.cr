@@ -7,7 +7,9 @@ module HTTP2
     class Request < HTTP::Request
       # :nodoc:
       def self.new(head : Message::Request, body : IO?, remote_address : Socket::Address?, local_address : Socket::Address?) : Request
-        request = new(head.method, head.resource, head.headers, body)
+        # without *internal* it would copy the headers: nothing else reads them
+        # from here on
+        request = new(head.method, head.resource, head.headers, body, internal: nil)
         request.received_over_http2(remote_address, local_address)
         request
       end
