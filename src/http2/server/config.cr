@@ -29,7 +29,8 @@ module HTTP2
       # Time for the rest of a frame, or of a header section, that has begun.
       property read_timeout : Time::Span = 30.seconds
 
-      # Time one write to the socket may take.
+      # Time one write to the socket may take, and all that is left to send once
+      # the connection has ended.
       property write_timeout : Time::Span = 30.seconds
 
       # Time a handler waits for the client: for more of a request body, or for

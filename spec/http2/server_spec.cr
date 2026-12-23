@@ -1,7 +1,7 @@
-require "file_utils"
 require "log/spec"
 require "../spec_helper"
 require "../../src/http2/server"
+require "../support/certificate"
 require "../support/client"
 
 private alias Code = HTTP2::ErrorCode
@@ -82,6 +82,83 @@ describe HTTP2::Server do
         client.get("/first").text.should eq("/first")
         gate.send(nil)
         client.wait(waiting).text.should eq("/wait")
+      end
+    end
+
+    it "hold nothing of other ones, though their memory is used again" do
+      secret = "secret" * 5000
+      strays = 0
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        response = context.response
+        case context.request.path
+        when "/secret" then response.print(secret)
+        when "/raise"
+          response.print(secret)
+          raise "a bug"
+        when "/reset"
+          response.print(secret)
+          response.reset
+          response.print("clean")
+        when "/stray"
+          # a fiber the handler forgot, of a request the client cancels
+          spawn do
+            loop { response.write(secret.to_slice) }
+          rescue HTTP::Server::ClientError | IO::Error
+            strays += 1
+          end
+          sleep 1.millisecond
+        when "/late"
+          response.print("clean")
+          response.close
+          # the response has ended, and its memory with it
+          expect_raises(IO::Error) { response.print(secret) }
+        else
+          # in small pieces, over a moment
+          20.times { response.print(context.request.query); sleep 100.microseconds }
+        end
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        Log.capture("http2.server") do
+          20.times do |i|
+            ids = %w(/clean?1 /secret /raise /reset /late /clean?2 /secret /clean?3).map { |path| {path, client.request("GET", path)} }
+            client.reset(ids[6][1]) if i.odd?
+            ids.each do |path, id|
+              next if id == ids[6][1]
+              response = client.wait(id)
+              case path
+              when "/secret" then response.text.should eq(secret)
+              when "/raise"  then response.text.should_not contain("secret")
+              when /clean/   then response.text.should eq(path[-1].to_s * 20)
+              else                response.text.should eq("clean")
+              end
+            end
+            stray = client.request("GET", "/stray")
+            until client.responses[stray].body.size > 0
+              client.read
+            end
+            client.reset(stray)
+            %w(/clean?4 /reset).each { |path| client.get(path).text.should_not contain("secret") }
+          end
+          # each was refused
+          limit = Time.instant + 2.seconds
+          while strays < 20 && Time.instant < limit
+            sleep 1.millisecond
+          end
+          strays.should eq(20)
+          (limit - Time.instant).should be > 1.5.seconds
+        end
+      end
+    end
+
+    it "come whole after the connection was quiet, and gave its memory up" do
+      with_tls_server do |address|
+        client = Client.new(tls(address, "h2"))
+        client.get("/large").body.size.should eq(1_000_000)
+        client.request("GET", "/version") # its answer is not read before the pause
+        sleep HTTP2::Server::Session::QUIET_TIME + 200.milliseconds
+        client.get("/large").body.size.should eq(1_000_000)
+        client.responses[3].text.should start_with("HTTP/2")
       end
     end
 
@@ -209,7 +286,64 @@ describe HTTP2::Server do
     end
   end
 
+  it "is not surprised by a client that left before its connection began" do
+    listener = TCPServer.new("127.0.0.1", 0)
+    client = TCPSocket.new("127.0.0.1", listener.local_address.port)
+    socket = listener.accept
+    client.linger = 0
+    client.close
+    expect_raises(Socket::Error) { socket.remote_address }
+    HTTP2::Server.new(->(_context : HTTP::Server::Context) { }).serve(socket)
+  ensure
+    socket.try(&.close)
+    listener.try(&.close)
+  end
+
+  describe "a bug below the connection" do
+    it "ends it with a reason when reading fails" do
+      with_faulty_connection do |client, socket, ended|
+        client.get("/").text.should eq("hello")
+        Log.capture("http2.server") do |logs|
+          socket.fail_to_read = true
+          client.send(Type::PING, 0_u8, 0, Bytes.new(8))
+          goaway_of(client).should eq(Code::INTERNAL_ERROR)
+          logs.check(:error, /while reading/)
+        end
+        ended.receive
+      end
+    end
+
+    it "ends it, and the handlers, when writing fails" do
+      with_faulty_connection do |client, socket, ended|
+        client.get("/").text.should eq("hello")
+        Log.capture("http2.server") do |logs|
+          socket.fail_to_write = true
+          # nothing would ever tell this handler
+          client.request("POST", "/", end_stream: false)
+          client.request("GET", "/")
+          ended.receive
+          logs.check(:error, /while writing/)
+        end
+        client.drain
+      end
+    end
+  end
+
   describe "time limits" do
+    it "ends a connection whose client takes the last bytes too slowly" do
+      with_faulty_connection(config { |c| c.write_timeout = 200.milliseconds }) do |client, socket, ended|
+        # every write moves on, a little at a time
+        socket.slow = true
+        client.request("GET", "/large")
+        sleep 50.milliseconds
+        # breaks the protocol
+        client.send(Type::PING, 0_u8, 1, Bytes.new(8))
+        started = Time.instant
+        ended.receive
+        (Time.instant - started).should be < 500.milliseconds
+      end
+    end
+
     it "ends a connection that stops in the preface, or before its settings" do
       with_server(config { |c| c.handshake_timeout = 50.milliseconds }) do |address|
         client = connect(address, start: false)
@@ -517,18 +651,57 @@ describe HTTP2::Server do
   end
 end
 
-private def with_tls_server(&) : Nil
-  directory = File.join(Dir.tempdir, "http2-spec-#{Random.rand(UInt32)}")
-  Dir.mkdir(directory)
-  key, certificate = File.join(directory, "key.pem"), File.join(directory, "cert.pem")
-  status = Process.run("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", certificate])
-  raise "openssl failed" unless status.success?
-  context = OpenSSL::SSL::Context::Server.new
-  context.certificate_chain = certificate
-  context.private_key = key
-  # weak suites, to see them refused
-  context.ciphers = "ALL:@SECLEVEL=0"
+# A socket with bugs, each of which shows once.
+private class FaultySocket < TCPSocket
+  property? fail_to_read = false
+  property? fail_to_write = false
+  property? slow = false
 
+  def unbuffered_read(slice : Bytes) : Int32
+    count = super
+    return count unless fail_to_read?
+    @fail_to_read = false
+    raise "a bug"
+  end
+
+  def unbuffered_write(slice : Bytes) : Nil
+    if slow?
+      while slice.size > 1000
+        super(slice[0, 1000])
+        slice += 1000
+        sleep 20.milliseconds
+      end
+    end
+    return super unless fail_to_write?
+    @fail_to_write = false
+    raise "a bug"
+  end
+end
+
+# Yields a client, the server's end of its connection, and a channel that
+# receives when the server is done with it.
+private def with_faulty_connection(config : HTTP2::Server::Config = HTTP2::Server::Config.new, &) : Nil
+  config.linger_timeout = 50.milliseconds
+  server = HTTP2::Server.new(config) do |context|
+    context.request.body.try(&.skip_to_end)
+    context.response.write(context.request.path == "/large" ? Bytes.new(1_000_000) : "hello".to_slice)
+  end
+  TCPServer.open("127.0.0.1", 0) do |listener|
+    socket = FaultySocket.new("127.0.0.1", listener.local_address.port)
+    client = Client.new(listener.accept)
+    ended = Channel(Nil).new(1)
+    spawn do
+      server.serve(socket)
+    ensure
+      socket.close
+      ended.send(nil)
+    end
+    yield client, socket, ended
+    client.io.close
+  end
+end
+
+private def with_tls_server(&) : Nil
   server = HTTP::Server.new do |http|
     case http.request.path
     when "/version" then http.response.print("#{http.request.version} #{http.request.method} #{http.request.headers["Host"]}")
@@ -537,14 +710,13 @@ private def with_tls_server(&) : Nil
     end
   end
   server.http2.linger_timeout = 50.milliseconds
-  address = server.bind_tls("127.0.0.1", 0, context)
+  address = server.bind_tls("127.0.0.1", 0, Certificate.context)
   spawn server.listen
   begin
     yield address, server
   ensure
     server.close
     server.http2_server.shutdown(100.milliseconds)
-    FileUtils.rm_rf(directory)
   end
 end
 

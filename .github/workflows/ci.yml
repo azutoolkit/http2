@@ -19,11 +19,13 @@ jobs:
         crystal: [1.22.1, latest]
     steps:
       - uses: actions/checkout@v7
-      - run: crystal tool format --check src spec samples
+      - run: crystal tool format --check src spec samples benchmark
       - run: crystal build --no-codegen samples/server.cr
+      - run: crystal build --no-codegen benchmark/server.cr
       - run: crystal spec
         env:
           FUZZ_SECONDS: 20
+      - run: crystal run --release spec/support/soak.cr -- 15
 
   h2spec:
     runs-on: ubuntu-latest

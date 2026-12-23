@@ -1,0 +1,48 @@
+# The server `benchmark/run` measures. It speaks HTTP/1.1 and HTTP/2 through the
+# same handler.
+#
+#     server [CERTIFICATE KEY]
+#
+# Prints its port.
+require "../src/http2/server"
+
+CHUNK = Bytes.new(65_536, 'x'.ord.to_u8)
+
+server = HTTP::Server.new do |context|
+  request, response = context.request, context.response
+  case request.path
+  when "/bytes"
+    left = request.query_params["n"].to_i64
+    response.content_length = left
+    while left > 0
+      chunk = CHUNK[0, Math.min(left, CHUNK.size)]
+      response.write(chunk)
+      left -= chunk.size
+    end
+  when "/upload"
+    request.body.try(&.skip_to_end)
+  when "/headers"
+    30.times { |i| response.headers["x-field-#{i}"] = "value #{i}" }
+    response.print "ok"
+  when "/allocated"
+    # bytes allocated since the start
+    response.print GC.stats.total_bytes
+  else
+    response.content_type = "text/plain"
+    response.print "Hello, World!"
+  end
+end
+
+if certificate = ARGV[0]?
+  context = OpenSSL::SSL::Context::Server.new
+  context.certificate_chain = certificate
+  context.private_key = ARGV[1]
+  address = server.bind_tls("127.0.0.1", 0, context)
+else
+  server.http2_cleartext = true
+  address = server.bind_tcp("127.0.0.1", 0)
+end
+puts address.port
+STDOUT.flush
+Signal::TERM.trap { exit }
+server.listen

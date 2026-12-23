@@ -14,6 +14,9 @@ module HTTP2
     class Session
       # About how much is written to the socket at once.
       OUTPUT_SIZE = 65_536
+      # How long the client may be quiet before the memory that only makes it
+      # faster is given up.
+      QUIET_TIME = 1.second
       # How long the client gets to answer that it knows this server is leaving.
       NOTICE_TIMEOUT = 1.second
 
@@ -23,20 +26,28 @@ module HTTP2
       # Requests that wait for a handler to return.
       @waiting = Deque(Stream).new
       @running = 0
+      # Whether it was given up, and nothing came since.
+      @resting = false
       @written = Channel(Nil).new
       @done = Channel(Nil).new
 
       def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config)
         @transport = Transport.new(io)
-        @remote_address = io.remote_address if io.responds_to?(:remote_address)
-        @local_address = io.local_address if io.responds_to?(:local_address)
+        begin
+          @remote_address = io.remote_address if io.responds_to?(:remote_address)
+          @local_address = io.local_address if io.responds_to?(:local_address)
+        rescue Socket::Error
+          # the client has left already: reading will tell
+        end
         @connection = Connection.new(@config)
+        @buffers = Buffers.new
         @mutex = Mutex.new
         @started = Time.instant
       end
 
       # Returns when the connection has ended. The socket is still open.
       def run : Nil
+        @transport.take_over
         @transport.write_timeout = @config.write_timeout
         @connection.start
         spawn write
@@ -47,13 +58,27 @@ module HTTP2
           @connection.fail(ex)
         rescue ex : IO::Error | OpenSSL::Error
           Log.debug(exception: ex) { "HTTP/2 connection lost" }
+        rescue ex
+          Log.error(exception: ex) { "Unhandled exception while reading from an HTTP/2 connection" }
+          @connection.close(ErrorCode::INTERNAL_ERROR)
         end
         @connection.close
-        @written.receive?
+        wait_for_writer
         @transport.linger(@config.linger_timeout)
       ensure
         @connection.close
         @done.close
+      end
+
+      # Once the connection has ended, a client may not take what is left of it
+      # as slowly as it likes.
+      private def wait_for_writer : Nil
+        select
+        when @written.receive?
+        when timeout(@config.write_timeout)
+          @transport.abort
+          @written.receive?
+        end
       end
 
       # Lets the client finish what it began, for *timeout* at most.
@@ -121,9 +146,16 @@ module HTTP2
           deadline ||= @started + @config.handshake_timeout unless @connection.ready?
           deadline ||= idle_since + @config.idle_timeout if idle_since
           deadline ||= Time.instant + @config.stall_timeout
+          rest_at = Time.instant + QUIET_TIME unless @resting
           begin
-            return @transport.read(bytes[0, 1], deadline)
+            read = @transport.read(bytes[0, 1], rest_at ? Math.min(rest_at, deadline) : deadline)
+            @resting = false
+            return read
           rescue IO::TimeoutError
+            if rest_at && rest_at < deadline
+              rest
+              next
+            end
             raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "unfinished header block") if block_deadline
             raise ConnectionError.new(ErrorCode::SETTINGS_TIMEOUT, "no SETTINGS") unless @connection.ready?
             # requests may have ended, or begun, during the wait
@@ -135,6 +167,12 @@ module HTTP2
         end
       end
 
+      private def rest : Nil
+        @resting = true
+        @buffers.clear
+        @connection.rest
+      end
+
       # --------------------------------------------------------- writing
 
       private def write : Nil
@@ -143,23 +181,32 @@ module HTTP2
           closed = @connection.closed?
           @connection.take(buffer, OUTPUT_SIZE)
           if buffer.size > 0
-            @transport.io.write(buffer.to_slice)
-            @transport.io.flush
+            @transport.write(buffer.to_slice)
             buffer.clear
           elsif closed
             break
           else
-            # an idle connection holds no memory for this
-            buffer = IO::Memory.new
+            if @resting
+              buffer = IO::Memory.new
+              @transport.rest
+            end
             @connection.output.receive
           end
         end
       rescue ex : IO::Error | OpenSSL::Error
         Log.debug(exception: ex) { "HTTP/2 connection lost" }
-        @connection.close
-        @transport.abort
+        give_up
+      rescue ex
+        Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
+        give_up
       ensure
         @written.close
+      end
+
+      # Nothing can be sent any more: ends the fibers that wait for it.
+      private def give_up : Nil
+        @connection.close
+        @transport.abort
       end
 
       # -------------------------------------------------------- handling
@@ -194,7 +241,7 @@ module HTTP2
           body = Body.new(@connection, stream, pace, expects_continue)
         end
         request = Request.new(head, body, @remote_address, @local_address)
-        response = Response.new(@connection, stream, body, pace)
+        response = Response.new(@connection, stream, body, pace, @buffers)
         context = HTTP::Server::Context.new(request, response, remote_address: @remote_address, local_address: @local_address)
         Log.with_context { call(context, response, stream) }
         response.wait
@@ -227,6 +274,8 @@ module HTTP2
         rescue ex : HTTP::Server::ClientError
           raise IO::Error.new(ex.message, ex)
         end
+      ensure
+        response.release
       end
     end
   end

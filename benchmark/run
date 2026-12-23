@@ -1,0 +1,154 @@
+#!/bin/bash
+# Measures the server of this checkout and, to compare, the one of a git revision:
+#
+#     benchmark/run [REVISION]
+#     PARTS="counted timed idle" benchmark/run [REVISION]
+#
+# Needs h2load (nghttp2), valgrind and openssl, and Linux. Instructions and bytes
+# allocated hardly change from one run to the next; CPU time and speed do, so
+# their runs alternate between the two servers and the best one counts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$work"' EXIT
+
+parts=" ${PARTS:-counted timed idle} "
+servers=(new)
+if [ $# -gt 0 ]; then
+  servers=(old new)
+  mkdir -p "$work/tree/benchmark"
+  git archive "$1" src | tar x -C "$work/tree"
+  cp benchmark/*.cr "$work/tree/benchmark/"
+  (cd "$work/tree" && crystal build --release benchmark/server.cr -o "$work/old") &
+fi
+crystal build --release benchmark/server.cr -o "$work/new" &
+crystal build benchmark/idle.cr -o "$work/idle"
+wait
+for server in "${servers[@]}"; do [ -x "$work/$server" ]; done
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+head -c 10000000 /dev/zero >"$work/10mb"
+
+# start NAME SCHEME [COMMAND...]: sets pid and url
+start() {
+  local out binary=$work/$1 scheme=$2
+  shift 2
+  out=$(mktemp -p "$work")
+  local files=()
+  [ "$scheme" = https ] && files=("$work/cert.pem" "$work/key.pem")
+  "$@" "$binary" "${files[@]}" >"$out" 2>/dev/null &
+  pid=$!
+  until [ -s "$out" ]; do sleep 0.05; done
+  url=$scheme://127.0.0.1:$(cat "$out")
+}
+
+# Waits, so that valgrind has written its files.
+stop() { kill "$pid"; wait "$pid" 2>/dev/null || true; }
+
+load() {
+  h2load "$@" | grep -q ' 0 failed, 0 errored, 0 timeout' || { echo "h2load $* failed" >&2; exit 1; }
+}
+
+allocated() { curl -sk --http1.1 "$url/allocated"; }
+
+windows="-w 24 -W 24"
+# NAME|SCHEME|UNITS|h2load's options|path|unit
+counted=(
+  "small|http|2000|-n 2000 -c 1 -m 20|/|request"
+  "small, one at a time|http|2000|-n 2000 -c 1 -m 1|/|request"
+  "small, TLS|https|2000|-n 2000 -c 1 -m 20|/|request"
+  "30 headers|http|1000|-n 1000 -c 1 -m 20|/headers|request"
+  "100 KB|http|300|-n 300 -c 1 -m 5 $windows|/bytes?n=100000|request"
+  "download|http|40|-n 1 -c 1 $windows|/bytes?n=40000000|MB"
+  "download, TLS|https|40|-n 1 -c 1 $windows|/bytes?n=40000000|MB"
+  "four downloads|http|40|-n 4 -c 1 -m 4 $windows|/bytes?n=10000000|MB"
+  "upload|http|40|-n 4 -c 1 -m 1 -d $work/10mb|/upload|MB"
+)
+
+# Runs one case of `counted` for one server.
+count() {
+  IFS='|' read -r name scheme units options path unit <<<"$1"
+  local before instructions bytes file
+  start "$2" "$scheme"
+  # shellcheck disable=SC2086
+  load $options "$url$path" # what is allocated once
+  before=$(allocated)
+  # shellcheck disable=SC2086
+  load $options "$url$path"
+  bytes=$((($(allocated) - before) / units))
+  stop
+
+  file=$(mktemp -u -p "$work")
+  start "$2" "$scheme" valgrind --tool=callgrind --callgrind-out-file="$file"
+  # shellcheck disable=SC2086
+  load $options "$url$path"
+  callgrind_control -z "$pid" >/dev/null 2>&1
+  # shellcheck disable=SC2086
+  load $options "$url$path"
+  callgrind_control -d "$pid" >/dev/null 2>&1
+  instructions=$(($(sed -n 's/^\(summary\|totals\): *//p' "$file".1 | head -n 1) / units))
+  stop
+  printf '%-24s %-4s %12d instructions %9d bytes  per %s\n' "$name" "$2" "$instructions" "$bytes" "$unit"
+}
+
+if [[ $parts == *" counted "* ]]; then
+echo "== counted"
+i=0
+for case in "${counted[@]}"; do
+  for server in "${servers[@]}"; do
+    count "$case" "$server" >"$work/count.$(printf %03d $i)" &
+    counters[i]=$!
+    i=$((i + 1))
+    # a few at once
+    [ $((i % 4)) -eq 0 ] && wait "${counters[@]: -4}"
+  done
+done
+wait "${counters[@]}"
+cat "$work"/count.*
+fi
+
+if [[ $parts == *" timed "* ]]; then
+echo "== timed (best of 5): milliseconds of CPU, milliseconds in all"
+ticks() { awk '{print $14 + $15}' "/proc/$pid/stat"; }
+timed=(
+  "30,000 small, 20 at a time|http|-n 30000 -c 10 -m 20|/"
+  "30,000 small, 1 at a time|http|-n 30000 -c 10 -m 1|/"
+  "30,000 small, TLS|https|-n 30000 -c 10 -m 20|/"
+  "300 MB|http|-n 3 -c 1 $windows|/bytes?n=100000000"
+  "300 MB, TLS|https|-n 3 -c 1 $windows|/bytes?n=100000000"
+  "300 MB, HTTP/1.1 over TLS|https|--h1 -n 3 -c 1|/bytes?n=100000000"
+)
+for case in "${timed[@]}"; do
+  IFS='|' read -r name scheme options path <<<"$case"
+  declare -A cpu=() wall=()
+  for _ in 1 2 3 4 5; do
+    for server in "${servers[@]}"; do
+      start "$server" "$scheme"
+      ticks0=$(ticks) time0=$(date +%s%N)
+      # shellcheck disable=SC2086
+      load $options "$url$path"
+      ms=$((($(date +%s%N) - time0) / 1000000)) used=$((($(ticks) - ticks0) * 10))
+      stop
+      [ "$used" -lt "${cpu[$server]:-999999}" ] && cpu[$server]=$used
+      [ "$ms" -lt "${wall[$server]:-999999}" ] && wall[$server]=$ms
+    done
+  done
+  for server in "${servers[@]}"; do
+    printf '%-30s %-4s %6d %6d\n' "$name" "$server" "${cpu[$server]}" "${wall[$server]}"
+  done
+done
+fi
+
+if [[ $parts == *" idle "* ]]; then
+echo "== bytes of memory for each of 1000 idle connections"
+for scheme in http https; do
+  for server in "${servers[@]}"; do
+    start "$server" "$scheme"
+    tls=
+    [ "$scheme" = https ] && tls=tls
+    # shellcheck disable=SC2086
+    printf '%-30s %-4s %8d\n' "$scheme" "$server" "$("$work/idle" "${url##*:}" "$pid" 1000 $tls)"
+    stop
+  done
+done
+fi

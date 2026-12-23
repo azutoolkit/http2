@@ -1,4 +1,5 @@
 require "http/server/response"
+require "./buffers"
 
 module HTTP2
   class Server
@@ -7,7 +8,7 @@ module HTTP2
       @stream_output : Output
 
       # :nodoc:
-      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace)
+      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace, @buffers : Buffers)
         @stream_output = uninitialized Output
         super(IO::Memory.new(0), "HTTP/2.0")
         @output = @stream_output = Output.new(self)
@@ -44,6 +45,17 @@ module HTTP2
         else
           respond_with_status(:internal_server_error)
         end
+      end
+
+      protected def take_buffer : UInt8*
+        @buffers.take
+      end
+
+      # Gives back the memory of a response that has ended: nothing can be
+      # written to it any more.
+      # :nodoc:
+      def release : Nil
+        @stream_output.release.try { |buffer| @buffers.give(buffer) }
       end
 
       # Waits until the client was sent everything.
@@ -130,6 +142,18 @@ module HTTP2
           ensure
             @closed = true
           end
+        end
+
+        # Returns the buffer, if one was used.
+        def release : UInt8*?
+          @closed = true
+          @out_count = 0
+          buffer, @out_buffer = @out_buffer, Pointer(UInt8).null
+          buffer unless buffer.null?
+        end
+
+        private def out_buffer
+          @out_buffer ||= @response.take_buffer
         end
 
         # The whole response is here: its length is known.

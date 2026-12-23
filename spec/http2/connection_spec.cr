@@ -651,4 +651,22 @@ describe HTTP2::Connection do
       peer.connection.ping.should be_true
     end
   end
+
+  it "keeps little memory for request bodies that were read, whatever the client sends" do
+    peer = Peer.ready
+    scratch = Bytes.new(200_000)
+    streams = Array.new(100) do |i|
+      stream = peer.request!(2 * i + 1, Peer::POST, end_stream: false)
+      12.times { peer.send(Type::DATA, 0_u8, stream.id, Bytes.new(16_384)) }
+      while peer.connection.read(stream, scratch)
+      end
+      peer.output
+      stream
+    end
+    streams.sum(&.received.size).should eq(0)
+    streams.sum(&.received.capacity).should be <= 2 * 1_048_576 + 98 * 16_384
+
+    peer.connection.rest
+    streams.sum(&.received.capacity).should eq(0)
+  end
 end

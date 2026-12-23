@@ -10,8 +10,10 @@ Crystal 1.22.1 or newer. There is nothing else to install: the shard has no depe
 ```bash
 crystal spec                               # everything, with a 2 second fuzz run
 FUZZ_SECONDS=60 crystal spec spec/http2/fuzz_spec.cr   # a longer fuzz run; FUZZ_SEED repeats one
-crystal tool format --check src spec samples
+crystal tool format --check src spec samples benchmark
 script/h2spec                              # h2spec, strict; H2SPEC names its binary
+crystal run --release spec/support/soak.cr -- 60       # a server under abuse, for a minute
+benchmark/run origin/master                # what a change costs or saves; needs h2load and valgrind
 ```
 
 ## What a change needs
