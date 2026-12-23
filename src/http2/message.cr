@@ -27,7 +27,7 @@ module HTTP2
       method = scheme = path = authority = nil
       headers = HTTP::Headers.new
       cookies = nil
-      regular = false
+      regular = host_given = length_given = false
 
       fields.each do |name, value|
         check_value(name, value)
@@ -46,6 +46,10 @@ module HTTP2
 
         regular = true
         check_name(name)
+        case name
+        when "host"           then host_given = true
+        when "content-length" then length_given = true
+        end
         if name == "cookie"
           # split by clients for compression (RFC 9113, section 8.2.3)
           (cookies ||= [] of String) << value
@@ -57,7 +61,9 @@ module HTTP2
       add(headers, "Cookie", cookies.join("; ")) if cookies
       raise Malformed.new("no :method") unless method
       raise Malformed.new("invalid :method") unless token?(method)
-      check_authority(headers, authority, required: method == "CONNECT" || scheme.in?("http", "https"))
+      host = the_host(headers) if host_given
+      check_authority(host, authority, required: method == "CONNECT" || scheme.in?("http", "https"))
+      headers["Host"] = authority if authority
 
       if method == "CONNECT"
         raise Malformed.new("CONNECT without :authority") unless authority
@@ -70,7 +76,7 @@ module HTTP2
         resource = path
       end
 
-      Request.new(method, resource, headers, content_length(headers))
+      Request.new(method, resource, headers, length_given ? content_length(headers) : nil)
     end
 
     # Checks a trailer section and returns it as headers.
@@ -145,18 +151,20 @@ module HTTP2
     private def self.once(name : String, current : String?, value : String) : String
       raise Malformed.new("#{name} given twice") if current
       raise Malformed.new("empty #{name}") if value.empty?
+      raise Malformed.new("invalid #{name}") if value.to_slice.any? { |byte| byte <= 0x20 || byte == 0x7f }
       value
     end
 
     private def self.add(headers : HTTP::Headers, name : String, value : String) : Nil
+      # refuses control characters but the tab (RFC 9110, section 5.5)
       headers.add(name, value)
     rescue ArgumentError
-      raise Malformed.new("invalid field")
+      raise Malformed.new("invalid field value")
     end
 
     private def self.check_name(name : String) : Nil
       # uppercase letters are not allowed (RFC 9113, section 8.2.1)
-      raise Malformed.new("invalid field name") unless token?(name) && name.to_slice.none? { |byte| uppercase?(byte) }
+      raise Malformed.new("invalid field name") unless token?(name, LOWER_TOKEN)
       raise Malformed.new("field of an HTTP/1 connection") if CONNECTION_FIELDS.includes?(name)
     end
 
@@ -166,31 +174,28 @@ module HTTP2
       if space?(value.byte_at(0)) || space?(value.byte_at(value.bytesize - 1))
         raise Malformed.new("field value with a space at an end")
       end
-      value.each_byte do |byte|
-        # no control characters but the tab (RFC 9110, section 5.5)
-        raise Malformed.new("invalid field value") if (byte < 0x20 && byte != 0x09) || byte == 0x7f
-      end
     end
 
     # The authority of a request is in :authority, or in Host for a request
     # converted from HTTP/1. When both are there they must agree.
-    private def self.check_authority(headers : HTTP::Headers, authority : String?, required : Bool) : Nil
-      hosts = headers.get?("Host")
-      raise Malformed.new("Host given twice") if hosts && hosts.size > 1
-      host = hosts.try(&.first)
-
+    private def self.check_authority(host : String?, authority : String?, required : Bool) : Nil
       if authority
-        raise Malformed.new("invalid :authority") if authority.includes?('@') || authority.to_slice.any? { |byte| byte <= 0x20 }
+        raise Malformed.new("invalid :authority") if authority.includes?('@')
         raise Malformed.new("Host differs from :authority") if host && host.compare(authority, case_insensitive: true) != 0
-        headers["Host"] = authority
       elsif required
         raise Malformed.new("neither :authority nor Host") if host.nil? || host.empty?
       end
     end
 
+    private def self.the_host(headers : HTTP::Headers) : String
+      hosts = headers.get("Host")
+      raise Malformed.new("Host given twice") if hosts.size > 1
+      hosts.first
+    end
+
     private def self.check_path(path : String, method : String) : Nil
       return if path == "*" && method == "OPTIONS"
-      raise Malformed.new("invalid :path") if !path.starts_with?('/') || path.to_slice.any? { |byte| byte <= 0x20 }
+      raise Malformed.new("invalid :path") unless path.starts_with?('/')
     end
 
     private def self.content_length(headers : HTTP::Headers) : UInt64?
@@ -202,13 +207,14 @@ module HTTP2
       value.to_u64
     end
 
-    private def self.token?(text : String) : Bool
-      return false if text.empty?
-      text.to_slice.all? do |byte|
-        case byte
-        when 0x30..0x39, 0x41..0x5a, 0x61..0x7a then true
-        else                                         "!#$%&'*+-.^_`|~".to_slice.includes?(byte)
-        end
+    # The characters of a token (RFC 9110, section 5.6.2), a bit for each byte
+    # below 128, and those without the uppercase letters.
+    private TOKEN       = {0x03ff6cfa00000000_u64, 0x57ffffffc7fffffe_u64}
+    private LOWER_TOKEN = {0x03ff6cfa00000000_u64, 0x57ffffffc0000000_u64}
+
+    private def self.token?(text : String, allowed : {UInt64, UInt64} = TOKEN) : Bool
+      !text.empty? && text.to_slice.all? do |byte|
+        byte < 128 && allowed.unsafe_fetch(byte >> 6).bit(byte & 63) == 1
       end
     end
   end

@@ -73,6 +73,34 @@ describe HTTP2::Message do
       malformed("invalid :path", without(":path") + [{":path", "*"}])
     end
 
+    it "takes every character it may take in a name or value, at each place, and no other" do
+      token = "!#$%&'*+-.^_`|~".bytes + ('0'..'9').map(&.ord) + ('a'..'z').map(&.ord)
+      256.times do |byte|
+        20.times do |place|
+          text = String.new(Bytes.new(20, 'a'.ord.to_u8).tap { |bytes| bytes[place] = byte.to_u8 })
+          {
+            { {text, "x"}, token.includes?(byte) },
+            { {"x", text}, byte >= 0x20 && byte != 0x7f && !(byte == 0x20 && place.in?(0, 19)) || (byte == 0x09 && !place.in?(0, 19)) },
+          }.each do |field, allowed|
+            taken = begin
+              HTTP2::Message.request(GET + [field]).headers[field[0]]? == field[1]
+            rescue HTTP2::Message::Malformed
+              false
+            end
+            fail "#{field.inspect}: #{taken}" if taken != allowed
+          end
+        end
+      end
+    end
+
+    it "refuses control characters and spaces in pseudo-header fields" do
+      {":method", ":scheme", ":authority", ":path"}.each do |name|
+        [0x00, 0x09, 0x0d, 0x1f, 0x20, 0x7f].each do |byte|
+          malformed("invalid #{name}", without(name) + [{name, "/a#{byte.chr}b"}])
+        end
+      end
+    end
+
     it "refuses the fields of an HTTP/1 connection" do
       {"connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"}.each do |name|
         malformed("HTTP/1 connection", GET + [{name, "x"}])

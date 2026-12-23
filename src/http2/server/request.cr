@@ -14,6 +14,13 @@ module HTTP2
         request
       end
 
+      # Without a `URI`, which most handlers need for nothing else, when the target
+      # is just a path and was not changed.
+      def path : String
+        return super if @uri || !@resource.starts_with?('/') || @resource.to_slice.any? { |byte| byte.in?('?'.ord, '#'.ord) }
+        @resource
+      end
+
       # Handlers may read the addresses here or in the context, as in HTTP/1.
       protected def received_over_http2(@remote_address, @local_address) : Nil
         @version = "HTTP/2.0"
