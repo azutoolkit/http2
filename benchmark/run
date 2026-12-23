@@ -21,8 +21,7 @@ if [ $# -gt 0 ]; then
   cp benchmark/*.cr "$work/tree/benchmark/"
   (cd "$work/tree" && crystal build --release benchmark/server.cr -o "$work/old") &
 fi
-crystal build --release benchmark/server.cr -o "$work/new" &
-crystal build benchmark/idle.cr -o "$work/idle"
+crystal build --release benchmark/server.cr -o "$work/new"
 wait
 for server in "${servers[@]}"; do [ -x "$work/$server" ]; done
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
@@ -174,14 +173,27 @@ done
 fi
 
 if [[ $parts == *" idle "* ]]; then
-echo "== bytes of memory for each of 1000 idle connections"
+echo "== memory for each of 2000 idle connections: bytes in all, bytes of stacks"
+# Resident KB of the server, and of its fibers' stacks: the mappings of nearly 8 MB.
+resident() {
+  awk '/^[0-9a-f]+-[0-9a-f]+ /{named = $6} /^Size:/{size = $2} /^Rss:/{all += $2; if (named == "" && size > 8000 && size <= 8192) stacks += $2} END {print all, stacks + 0}' "/proc/$pid/smaps"
+}
 for scheme in http https; do
   for server in "${servers[@]}"; do
     start "$server" "$scheme"
-    tls=
-    [ "$scheme" = https ] && tls=tls
-    # shellcheck disable=SC2086
-    printf '%-30s %-4s %8d\n' "$scheme" "$server" "$("$work/idle" "${url##*:}" "$pid" 1000 $tls)"
+    load -n 2000 -c 10 -m 10 "$url/"
+    read -r all stacks < <(resident)
+    # each makes a request at once and one ten seconds later, 500 begin each second
+    printf '0\t%s/\n10000\t%s/\n' "$url" "$url" >"$work/script"
+    load -c 2000 -r 500 --timing-script-file="$work/script" "$url/" &
+    idle=$!
+    sleep 6
+    # what is left to collect goes when others are served
+    load -n 20000 -c 5 -m 10 "$url/"
+    sleep 1.5
+    read -r all_idle stacks_idle < <(resident)
+    wait "$idle"
+    printf '%-30s %-4s %8d %8d\n' "$scheme" "$server" $(((all_idle - all) * 1024 / 2000)) $(((stacks_idle - stacks) * 1024 / 2000))
     stop
   done
 done
