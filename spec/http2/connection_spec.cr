@@ -379,6 +379,25 @@ describe HTTP2::Connection do
       after.call(50.milliseconds, 300_000, false).should eq(70_000)
     end
 
+    it "tells who waits for a stream of what changed just before" do
+      peer = Peer.ready
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.connection.read(stream, Bytes.new(1)).should be_nil
+      peer.data(1, "a")
+      stream.wait_readable(1.second)
+
+      peer.respond(stream)
+      while peer.connection.write(stream, Bytes.new(16_384)) > 0
+      end
+      peer.output
+      stream.wait_writable(1.second)
+
+      peer.connection.answered?(stream, or_wait: true).should be_false
+      peer.reset(1)
+      stream.wait_writable(1.second)
+      expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
+    end
+
     it "makes little for a request and its response" do
       peer = Peer.ready
       peer.window_update(0, 10_000_000)

@@ -386,9 +386,9 @@ describe HTTP2::Server do
       spawn { server.serve(ours); done.send(nil) }
       client = Client.new(theirs)
       10.times { client.get("/") }
-      alone = allocated(theirs, client, 100, at_once: 1)
-      together = allocated(theirs, client, 100, at_once: 10)
-      Math.max(alone, together).should be < 2_700
+      alone = allocated(theirs, client, 1000, at_once: 1)
+      together = allocated(theirs, client, 1000, at_once: 10)
+      Math.max(alone, together).should be < 2_500
       theirs.close
       done.receive
     end

@@ -78,7 +78,7 @@ module HTTP2
         # The fiber that writes takes its turn. For most responses that is
         # enough, and costs less than to wait with a time limit.
         Fiber.yield
-        until @connection.answered?(@stream)
+        until @connection.answered?(@stream, or_wait: true)
           wait_for_client
         end
       end

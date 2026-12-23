@@ -604,12 +604,16 @@ module HTTP2
       end
     end
 
-    # Takes as much of *slice* as there is room for. Returns how much.
+    # Takes as much of *slice* as there is room for. Returns how much: after 0,
+    # `Stream#wait_writable` waits for more.
     def write(stream : Stream, slice : Bytes) : Int32
       @mutex.synchronize do
         check_open(stream)
         count = Math.min(slice.size, room_for(stream, slice.size) - stream.outgoing.size)
-        return 0 if count <= 0
+        if count <= 0
+          stream.expect_writable
+          return 0
+        end
         account(stream) { stream.outgoing.write(slice[0, count]) }
         enqueue(stream)
         count
@@ -658,12 +662,14 @@ module HTTP2
     end
 
     # Whether the client was sent the whole response. Raises when it won't be.
-    def answered?(stream : Stream) : Bool
+    # `Stream#wait_writable` waits for it after a call *or_wait*.
+    def answered?(stream : Stream, or_wait : Bool = false) : Bool
       @mutex.synchronize do
         next true if stream.answered?
         if failure = stream.failure
           raise IO::Error.new(failure)
         end
+        stream.expect_writable if or_wait
         false
       end
     end
@@ -673,7 +679,7 @@ module HTTP2
     end
 
     # Reads from the body of a request. Returns 0 at its end, and nil when the
-    # rest did not arrive yet.
+    # rest did not arrive yet: `Stream#wait_readable` waits for it.
     def read(stream : Stream, slice : Bytes) : Int32?
       @mutex.synchronize do
         if failure = stream.failure
@@ -688,6 +694,7 @@ module HTTP2
           0
         else
           stream.waited = true
+          stream.expect_readable
           nil
         end
       end

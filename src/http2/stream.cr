@@ -80,13 +80,13 @@ module HTTP2
     # Why the stream can't be read or written any more.
     property failure : String?
 
+    # Few streams ever wait: these are made for the first who does.
     @readable : Signal?
-    @writable = Signal.new
+    @writable : Signal?
 
     def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow?, @send_window : Flow::SendWindow, @outgoing = ByteQueue.new)
       return unless @receive_window
       @received = ByteQueue.new
-      @readable = Signal.new
     end
 
     # Whether the header section left the stream open for a body. The state
@@ -95,20 +95,31 @@ module HTTP2
       !@receive_window.nil?
     end
 
+    # To be called before `wait_readable`, under the lock that was held to find
+    # nothing to read: `notify_readable` needs it too, so that no change is missed.
+    def expect_readable : Nil
+      @readable ||= Signal.new
+    end
+
+    # The same for `wait_writable`.
+    def expect_writable : Nil
+      @writable ||= Signal.new
+    end
+
     def notify_readable : Nil
       @readable.try(&.give)
     end
 
     def notify_writable : Nil
-      @writable.give
+      @writable.try(&.give)
     end
 
     def wait_readable(timeout : Time::Span) : Nil
-      @readable.try(&.wait(timeout, "read timed out"))
+      (@readable || raise "BUG: `expect_readable` comes first").wait(timeout, "read timed out")
     end
 
     def wait_writable(timeout : Time::Span) : Nil
-      @writable.wait(timeout, "write timed out")
+      (@writable || raise "BUG: `expect_writable` comes first").wait(timeout, "write timed out")
     end
   end
 end
