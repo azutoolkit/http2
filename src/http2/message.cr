@@ -111,6 +111,22 @@ module HTTP2
       def initialize(@status : HTTP::Status, @headers : HTTP::Headers)
       end
 
+      # The same as `encoder.encode(io, self)`, sooner for what a handler sent before.
+      def encode(encoder : HPACK::Encoder, io : IO) : Nil
+        encoder.begin_block(io)
+        status = STATUSES[@status.code - 100]? || @status.code.to_s
+        encoder.encode_new(io, ":status", status, ":status", status) unless encoder.repeat?(io, ":status", status)
+        @headers.@hash.each do |key, values|
+          next if values.is_a?(String) && encoder.repeat?(io, key.name, values)
+          name = Message.lowercase(key.name)
+          next if CONNECTION_FIELDS.includes?(name)
+          case values
+          in String        then encoder.encode_new(io, key.name, values, name, Message.trim(values))
+          in Array(String) then values.each { |value| encoder.encode_new(io, key.name, value, name, Message.trim(value)) }
+          end
+        end
+      end
+
       def each(& : {String, String} ->) : Nil
         yield({":status", STATUSES[@status.code - 100]? || @status.code.to_s})
         # what `HTTP::Headers` has to go through them makes an array of every value
