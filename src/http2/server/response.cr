@@ -74,6 +74,10 @@ module HTTP2
       # Waits until the client was sent everything.
       # :nodoc:
       def wait : Nil
+        return if @connection.answered?(@stream)
+        # The fiber that writes takes its turn. For most responses that is
+        # enough, and costs less than to wait with a time limit.
+        Fiber.yield
         until @connection.answered?(@stream)
           wait_for_client
         end

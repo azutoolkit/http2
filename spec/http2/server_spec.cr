@@ -25,6 +25,33 @@ private def eventually(timeout = 2.seconds, &) : Nil
   end
 end
 
+# What the server allocates for each of *count* requests, sent *at_once*: they
+# are made and read without allocating anything.
+private def allocated(io : IO, client : Client, count : Int32, at_once : Int32) : Int64
+  requests = IO::Memory.new
+  ends = [0]
+  count.times do |i|
+    client.write_request(requests, "GET", "/")
+    ends << requests.pos if (i + 1) % at_once == 0
+  end
+  received = Bytes.new(65_536)
+  before = GC.stats.total_bytes
+  ends.each_cons_pair do |from, to|
+    io.write(requests.to_slice[from, to - from])
+    io.flush
+    left = at_once
+    while left > 0
+      frames = received[0, io.read(received)]
+      until frames.empty?
+        header = HTTP2::Frame::Header.parse(frames)
+        left -= 1 if header.type <= Type::HEADERS && header.flag?(Flag::END_STREAM)
+        frames += 9 + header.length
+      end
+    end
+  end
+  (GC.stats.total_bytes - before).to_i64 // count
+end
+
 describe HTTP2::Server do
   describe "requests and responses" do
     it "reach the handlers of an HTTP::Server" do
@@ -345,6 +372,26 @@ describe HTTP2::Server do
   ensure
     socket.try(&.close)
     listener.try(&.close)
+  end
+
+  describe "memory" do
+    it "is little for a small request, alone or with others" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        context.response.content_type = "text/plain"
+        context.response.print "ok"
+      end
+      server = HTTP2::Server.new(handler)
+      ours, theirs = UNIXSocket.pair
+      done = Channel(Nil).new
+      spawn { server.serve(ours); done.send(nil) }
+      client = Client.new(theirs)
+      10.times { client.get("/") }
+      alone = allocated(theirs, client, 100, at_once: 1)
+      together = allocated(theirs, client, 100, at_once: 10)
+      Math.max(alone, together).should be < 2_700
+      theirs.close
+      done.receive
+    end
   end
 
   describe "a bug below the connection" do
