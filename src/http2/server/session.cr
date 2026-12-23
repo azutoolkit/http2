@@ -24,6 +24,8 @@ module HTTP2
       TURN = 1.millisecond
       # How many of them may begin before the first response is sent.
       GATHERED = 8
+      # How much of request bodies comes before the handlers get to read it.
+      BODY_TURN = 65_536
       # How long the client gets to answer that it knows this server is leaving.
       NOTICE_TIMEOUT = 1.second
 
@@ -41,6 +43,8 @@ module HTTP2
       @turn_over = false
       # Whether it was given up, and nothing came since.
       @resting = false
+      # How much of request bodies came since the handlers had their turn.
+      @body_size = 0
       # Why the connection ended: the first reason there was.
       @ending : Ending?
       @written = Channel(Nil).new
@@ -176,7 +180,18 @@ module HTTP2
         if stream = @connection.receive(header, @input.take(header.length))
           dispatch(stream)
         end
+        let_handlers_read(header.length) if header.type == Frame::Type::DATA
         true
+      end
+
+      # As long as there is more to read, this fiber does not wait, and on its thread
+      # no handler runs: a body would pile up, as much of it as the windows allow, in
+      # memory that has to grow for it.
+      private def let_handlers_read(size : Int32) : Nil
+        @body_size += size
+        return if @body_size < BODY_TURN
+        @body_size = 0
+        Response.let_others_run
       end
 
       # Waits for the first byte of a frame. False when the connection should end.
