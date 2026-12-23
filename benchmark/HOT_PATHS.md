@@ -1,7 +1,8 @@
 # Hot paths
 
 Where the server spends its time under `h2load`, what was tried to make it twice as fast, and what that gave. Read at
-`cac99fb` (0.2.1). Nothing here is in `src/`: the changes were prototypes, and their diffs are [at the end](#the-prototypes).
+`cac99fb` (0.2.1). The changes were prototypes, and their diffs are
+[at the end](#the-prototypes). Only G was made since, with a spec: `Session#let_handlers_read`.
 
 ## The answer
 
@@ -167,7 +168,7 @@ Do not read much into the numbers for downloads in cleartext. Even with a client
 
 ## In which order
 
-1. **G**, by itself: small, safe, and measured beyond doubt in cleartext.
+1. **G**, by itself: small and safe. Done.
 2. **A**, the largest, with the specs above written first.
 3. **E**, once its table does not cost idle connections anything.
 4. **C** and **D** together.
