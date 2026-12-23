@@ -507,6 +507,75 @@ describe HTTP2::Server do
       end
     end
 
+    # To close one half is not to leave, however long the handlers take.
+    it "waits for the handlers of a client that sends nothing more" do
+      release = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new { |context| release.receive?; context.response.print("done") }
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        ids = Array.new(10) { client.request("GET", "/") }
+        client.io.as(TCPSocket).close_write
+        ended = Channel(Nil).new
+        spawn { client.drain; ended.close }
+        select
+        when ended.receive? then fail "the connection ended before its requests were served"
+        when timeout(100.milliseconds)
+        end
+        release.close
+        ended.receive?
+        ids.map { |id| client.responses[id].text }.should eq(["done"] * 10)
+        ids.all? { |id| client.responses[id].ended? }.should be_true
+        client.goaway.try(&.code).should eq(Code::NO_ERROR)
+      end
+    end
+
+    it "tells a client that sends nothing more which responses don't fit in its windows" do
+      with_server do |address|
+        client = connect(address)
+        small, large = client.request("GET", "/"), client.request("GET", "/large", {"priority" => "u=7"})
+        client.io.as(TCPSocket).close_write
+        # long before `stall_timeout`
+        client.io.as(TCPSocket).read_timeout = 2.seconds
+        client.drain
+        client.responses[small].text.should eq("hello")
+        client.responses[small].ended?.should be_true
+        client.responses[large].reset.should eq(Code::CANCEL)
+      end
+    end
+
+    it "ends within the time of a shutdown for a client that sends nothing more" do
+      release = Channel(Nil).new
+      called = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new { called.send(nil); release.receive? }
+      with_server(handler: handler) do |address, server|
+        client = connect(address)
+        client.request("GET", "/")
+        called.receive
+        client.io.as(TCPSocket).close_write
+        started = Time.instant
+        server.http2_server.shutdown(100.milliseconds)
+        (Time.instant - started).should be < 1.second
+        server.http2_server.connections.should eq(0)
+        client.drain.closed?.should be_true
+        release.close
+      end
+    end
+
+    it "ends for a client that is gone, though a handler does not return" do
+      release = Channel(Nil).new
+      called = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new { called.send(nil); release.receive? }
+      with_server(config { |c| c.stall_timeout = 50.milliseconds }, handler) do |address, server|
+        client = connect(address)
+        client.request("GET", "/")
+        called.receive
+        client.io.close
+        eventually { server.http2_server.connections == 0 }
+        server.http2_server.stats.ended[Ending::ClientLeft].should eq(1)
+        release.close
+      end
+    end
+
     it "takes what comes in parts of any size, each after all before was read" do
       with_server do |address|
         client = connect(address)
@@ -1216,6 +1285,17 @@ describe HTTP2::Server do
         socket << "GET /version HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
         socket.flush
         socket.gets_to_end.should end_with("HTTP/1.1 GET a")
+      end
+    end
+
+    it "answers all that a client asked for before it said that it sends nothing more" do
+      with_tls_server do |address|
+        client = Client.new(tls(address, "h2"))
+        ids = Array.new(100) { client.request("GET", "/version") }
+        # `close` would not read what comes after it
+        LibSSL.ssl_shutdown(client.io.as(OpenSSL::SSL::Socket).@ssl)
+        client.drain
+        ids.count { |id| client.responses[id].ended? }.should eq(100)
       end
     end
 
