@@ -24,9 +24,10 @@ class Peer
   def initialize(**options)
     config = HTTP2::Server::Config.new
     {% for name in %w(max_concurrent_streams max_header_list_size stream_window_size connection_window_size max_connection_window_size send_buffer_size connection_send_buffer_size
-                     reset_burst reset_rate control_burst control_rate max_queued_replies) %}
+                     reset_burst reset_rate control_burst control_rate max_queued_replies min_transfer_rate) %}
       options[:{{name.id}}]?.try { |value| config.{{name.id}} = value.as(Int32) }
     {% end %}
+    options[:stall_timeout]?.try { |time| config.stall_timeout = time.as(Time::Span) }
     @connection = HTTP2::Connection.new(config)
     @connection.start
   end

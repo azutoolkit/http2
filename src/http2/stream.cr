@@ -2,6 +2,7 @@ require "./byte_queue"
 require "./error"
 require "./flow"
 require "./message"
+require "./pace"
 require "./priority"
 require "./signal"
 
@@ -80,11 +81,13 @@ module HTTP2
     property data_sent_seen = 0_u64
     # The response ends after `outgoing` and `lent`.
     property? ending = false
+    # The patience left with the client that takes it: made for the first wait,
+    # most responses never do. And when a finished one was last looked at.
+    property pace : Pace?
+    property looked_at : Time::Instant?
     # In the connection's queue of streams with something to send.
     property? queued = false
 
-    # The client was sent the whole response.
-    property? answered = false
     # Why the stream can't be read or written any more.
     property failure : String?
 

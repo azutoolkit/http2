@@ -46,9 +46,9 @@ describe HTTP2::Connection do
       peer.respond(stream)
       peer.connection.write(stream, "hello".to_slice).should eq(5)
       peer.connection.finish(stream)
-      peer.connection.answered?(stream).should be_false
+      peer.connection.open?(stream).should be_true
       peer.said.should eq(["HEADERS 1", "DATA 1 5 END"])
-      peer.connection.answered?(stream).should be_true
+      peer.connection.open?(stream).should be_false
       peer.connection.idle_since.should_not be_nil
     end
 
@@ -136,7 +136,7 @@ describe HTTP2::Connection do
       peer.data(1, "abc")
       peer.respond(stream, end_stream: true)
       peer.said.should eq(["HEADERS 1 END", "RST_STREAM 1 NO_ERROR"])
-      peer.connection.answered?(stream).should be_true
+      peer.connection.open?(stream).should be_false
       # what is left of the body must not look like its end
       expect_raises(IO::Error, "the response has ended") { peer.connection.read(stream, Bytes.new(1)) }
       # sent before the client knew
@@ -194,7 +194,7 @@ describe HTTP2::Connection do
       expect_raises(IO::Error, "cancelled") { peer.connection.read(stream, Bytes.new(1)) }
       expect_raises(IO::Error, "cancelled") { peer.respond(stream) }
       expect_raises(IO::Error, "cancelled") { peer.connection.write(stream, Bytes.new(1)) }
-      expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
+      stream.failure.should eq("the client cancelled the request")
       peer.said.should be_empty
     end
   end
@@ -379,6 +379,32 @@ describe HTTP2::Connection do
       after.call(50.milliseconds, 300_000, false).should eq(70_000)
     end
 
+    it "is given up when it has ended and the client does not take it" do
+      peer = Peer.new(stall_timeout: 40.milliseconds, min_transfer_rate: 0)
+      peer.settings({4, 3})
+      peer.output
+      peer.connection.give_up_slow.should be_nil
+      peer.connection.slow_ones_due?.should be_false
+      slow, open = peer.request!(1), peer.request!(3)
+      {slow, open}.each { |stream| peer.respond(stream); peer.connection.write(stream, "hello".to_slice) }
+      peer.connection.finish(slow)
+      peer.connection.give_up_slow.should eq(40.milliseconds)
+      peer.output
+      peer.connection.slow_ones_due?.should be_false
+      sleep 25.milliseconds
+      # the client took something since
+      peer.connection.give_up_slow.should eq(40.milliseconds)
+      sleep 25.milliseconds
+      peer.connection.give_up_slow.not_nil!.should be < 20.milliseconds
+      sleep 20.milliseconds
+      peer.connection.slow_ones_due?.should be_true
+      peer.connection.give_up_slow
+      peer.said.should eq(["RST_STREAM 1 CANCEL"])
+      # its handler still watches the other one
+      peer.connection.open?(open).should be_true
+      peer.connection.give_up_slow.should be_nil
+    end
+
     it "tells who waits for a stream of what changed just before" do
       peer = Peer.ready
       stream = peer.request!(1, Peer::POST, end_stream: false)
@@ -392,10 +418,11 @@ describe HTTP2::Connection do
       peer.output
       stream.wait_writable(1.second)
 
-      peer.connection.answered?(stream, or_wait: true).should be_false
+      while peer.connection.write(stream, Bytes.new(16_384)) > 0
+      end
       peer.reset(1)
       stream.wait_writable(1.second)
-      expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
+      expect_raises(IO::Error, "cancelled") { peer.connection.write(stream, Bytes.new(1)) }
     end
 
     it "keeps no field of a header block, whatever becomes of it" do

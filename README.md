@@ -151,8 +151,9 @@ error. Other reasons are logged at the debug level. The logger is `http2.server`
 ## Design
 
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
-tested without a network. `HTTP2::Server` gives it one fiber that reads, one for each request, and one that writes, which
-ends when the connection is idle and is started again for the next thing to send.
+tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and others that call the handler
+for one request after the other: one, and one more for each handler that waits for something. As in HTTP/1.1, a fiber so
+serves several requests of a client. All but the one that reads end when there is nothing to do.
 
 Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the

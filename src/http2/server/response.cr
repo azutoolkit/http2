@@ -23,8 +23,6 @@ module HTTP2
       SMALLEST_LOAN = Frame::DEFAULT_MAX_SIZE
 
       @stream_output : Output
-      # Made for the first wait: most responses never do.
-      @pace : Pace?
 
       # :nodoc:
       def initialize(@connection : Connection, @stream : Stream, @body : Body?, @config : Config, @buffers : Buffers)
@@ -77,22 +75,11 @@ module HTTP2
         @stream_output.release.try { |buffer| @buffers.give(buffer) }
       end
 
-      # Waits until the client was sent everything.
-      # :nodoc:
-      def wait : Nil
-        return if @connection.answered?(@stream)
-        # The fiber that writes takes its turn. For most responses that is
-        # enough, and costs less than to wait with a time limit.
-        let_others_run
-        until @connection.answered?(@stream, or_wait: true)
-          wait_for_client
-        end
-      end
-
       # Behind all fibers that can run now. `Fiber.yield` waits for the event loop
       # as well, which is not asked while there is something to run: under load,
       # thousands of finished responses would pile up there.
-      private def let_others_run : Nil
+      # :nodoc:
+      def self.let_others_run : Nil
         Fiber.current.enqueue
         Fiber.suspend
       end
@@ -106,7 +93,7 @@ module HTTP2
       end
 
       private def wait_for_client : Nil
-        pace = @pace ||= @config.pace
+        pace = @stream.pace ||= @config.pace
         pace.moved(@connection.progress(@stream))
         begin
           pace.wait { |left| @stream.wait_writable(left) }
@@ -148,7 +135,7 @@ module HTTP2
       # use its memory for another client next.
       private def lend(slice : Bytes) : Bool
         return false unless @connection.lend(@stream, slice)
-        let_others_run
+        Response.let_others_run
         begin
           until @connection.returned?(@stream)
             wait_for_client

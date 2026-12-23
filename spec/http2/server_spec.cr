@@ -53,6 +53,16 @@ private def allocated(io : IO, client : Client, count : Int32, at_once : Int32) 
   (GC.stats.total_bytes - before).to_i64 // count
 end
 
+# Yields a client whose connection is served by the only fiber that runs at a time.
+private def in_one_lane(server : HTTP2::Server, &) : Nil
+  ours, theirs = UNIXSocket.pair
+  done = Channel(Nil).new
+  HTTP2::Server::Lane.run(HTTP2::Server::Lane.first(1)) { server.serve(ours); done.send(nil) }
+  yield Client.new(theirs)
+  theirs.close
+  done.receive
+end
+
 # Lets *client* be quiet, twice, and looks at what *server* keeps for it.
 private def check_idle(client : Client, server : HTTP::Server) : Nil
   client.get("/large").body.size.should eq(1_000_000)
@@ -533,8 +543,6 @@ describe HTTP2::Server do
       peer = Peer.ready
       config = HTTP2::Server::Config.new
       response = HTTP2::Server::Response.new(peer.connection, peer.request!(1), nil, config, HTTP2::Server::Buffers.new)
-      response.print "ok"
-      response.close
 
       # the event loop only gets its turn when no fiber can run
       turns, busy = 0, true
@@ -544,8 +552,9 @@ describe HTTP2::Server do
           Fiber.suspend
         end
       end
-      spawn { peer.output }
-      response.wait
+      spawn { peer.output; peer.connection.give_back }
+      # returns when it was sent from where it is
+      response.write(Bytes.new(20_000))
       busy = false
       turns.should be < 100_000
     end
@@ -698,6 +707,23 @@ describe HTTP2::Server do
       end
     end
 
+    it "gives up all short responses the client does not take, whatever else it takes" do
+      with_server(config { |c| c.stall_timeout = 100.milliseconds }) do |address|
+        client = connect(address, [{4_u16, 0_u32}])
+        client.reading = false
+        ignored = Array.new(5) { client.request("GET", "/") }
+        taken = client.request("GET", "/large")
+        spawn do
+          200.times { client.window_update(taken, 1000); sleep 5.milliseconds }
+        rescue IO::Error
+        end
+        started = Time.instant
+        ignored.each { |id| client.wait(id).reset.should eq(Code::CANCEL) }
+        (Time.instant - started).should be_close(100.milliseconds, 90.milliseconds)
+        client.responses[taken].reset.should be_nil
+      end
+    end
+
     it "gives up a request body, and a response, that move too slowly" do
       slow = config { |c| c.stall_timeout = 100.milliseconds; c.min_transfer_rate = 1000 }
       handler = HTTP::Handler::HandlerProc.new do |context|
@@ -760,6 +786,81 @@ describe HTTP2::Server do
     end
   end
 
+  describe "requests of one connection" do
+    it "don't wait for handlers that do" do
+      release = Channel(Nil).new
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        release.receive? if context.request.path == "/wait"
+        context.response.print("done")
+      end
+      in_one_lane(HTTP2::Server.new(handler)) do |client|
+        blocked, quick = [] of UInt32, [] of UInt32
+        requests = IO::Memory.new
+        40.times { |i| (i.even? ? blocked : quick) << client.write_request(requests, "GET", i.even? ? "/wait" : "/") }
+        client.io.write(requests.to_slice)
+        quick.each { |id| client.wait(id).text.should eq("done") }
+        # those that come later as well
+        client.get("/").text.should eq("done")
+        client.responses.count { |id, response| id.in?(blocked) && response.ended? }.should eq(0)
+        release.close
+        blocked.each { |id| client.wait(id).text.should eq("done") }
+      end
+    end
+
+    it "are served after one whose handler fails" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        raise "oops" if context.request.path == "/fail"
+        context.response.print("done")
+      end
+      in_one_lane(HTTP2::Server.new(handler)) do |client|
+        requests = IO::Memory.new
+        ids = Array.new(6) { |i| client.write_request(requests, "GET", i.even? ? "/fail" : "/") }
+        Log.capture("http2.server") do
+          client.io.write(requests.to_slice)
+          ids.map { |id| client.wait(id).status }.should eq([500, 200] * 3)
+        end
+      end
+    end
+
+    it "don't reach a handler when they are cancelled before their turn" do
+      served = [] of String
+      handler = HTTP::Handler::HandlerProc.new { |context| served << context.request.path }
+      in_one_lane(HTTP2::Server.new(handler)) do |client|
+        requests = IO::Memory.new
+        client.write_request(requests, "GET", "/first")
+        cancelled = client.write_request(requests, "GET", "/cancelled")
+        HTTP2::Frame.write_rst_stream(requests, cancelled, Code::CANCEL)
+        last = client.write_request(requests, "GET", "/last")
+        client.io.write(requests.to_slice)
+        client.wait(last).status.should eq(200)
+        served.should eq(["/first", "/last"])
+      end
+    end
+
+    it "let those of others have their turn" do
+      served = 0
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        next unless context.request.path == "/busy"
+        served += 1
+        started = Time.instant
+        while Time.instant - started < 1.millisecond
+        end
+      end
+      server = HTTP2::Server.new(handler)
+      in_one_lane(server) do |busy|
+        in_one_lane(server) do |other|
+          other.get("/")
+          requests = IO::Memory.new
+          100.times { busy.write_request(requests, "GET", "/busy") }
+          busy.io.write(requests.to_slice)
+          eventually { served > 0 }
+          other.get("/").status.should eq(200)
+          served.should be < 50
+        end
+      end
+    end
+  end
+
   it "runs no more handlers at once than streams, though clients cancel" do
     running = 0
     most = 0
@@ -774,11 +875,13 @@ describe HTTP2::Server do
     end
     with_server(config { |c| c.max_concurrent_streams = 5 }, handler) do |address|
       client = connect(address)
-      100.times { client.reset(client.request("GET", "/")) }
+      begun = Array.new(5) { client.request("GET", "/") }
+      eventually { running == 5 }
+      begun.each { |id| client.reset(id) }
+      95.times { client.reset(client.request("GET", "/")) }
       last = client.request("GET", "/")
       # cancelled with nothing after them
       3.times { client.reset(client.request("GET", "/")) }
-      eventually { running == 5 }
       sleep 50.milliseconds
       most.should eq(5)
       release.close

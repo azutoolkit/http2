@@ -70,6 +70,10 @@ module HTTP2
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
     @data_sent = 0_u64
+    # Responses that have an end the client was not sent yet: no handler waits
+    # for them any more. When those have to be looked at next.
+    @finished = 0
+    @look_at : Time::Instant?
     # The memory of what waits to be sent, of all streams.
     @outgoing_memory = 0
     # Those with something in what was taken last. For the one who takes.
@@ -704,6 +708,7 @@ module HTTP2
       @mutex.synchronize do
         check_open(stream)
         stream.ending = true
+        @finished += 1
         enqueue(stream)
       end
     end
@@ -712,26 +717,58 @@ module HTTP2
     # own when only its own window holds it back, or else all of the
     # connection's, as this server chose to send others first.
     def progress(stream : Stream) : UInt64
+      @mutex.synchronize { moved(stream) }
+    end
+
+    private def moved(stream : Stream) : UInt64
+      held_back = stream.send_window.available <= 0 && stream.pending > 0
+      moved = held_back ? stream.sent - stream.sent_seen : @data_sent - stream.data_sent_seen
+      stream.sent_seen = stream.sent
+      stream.data_sent_seen = @data_sent
+      moved
+    end
+
+    # Whether it is time for `give_up_slow`, though there is something to send.
+    def slow_ones_due? : Bool
       @mutex.synchronize do
-        held_back = stream.send_window.available <= 0 && stream.pending > 0
-        moved = held_back ? stream.sent - stream.sent_seen : @data_sent - stream.data_sent_seen
-        stream.sent_seen = stream.sent
-        stream.data_sent_seen = @data_sent
-        moved
+        return false if @finished == 0
+        now = Time.instant
+        now >= (@look_at ||= now + @config.stall_timeout)
       end
     end
 
-    # Whether the client was sent the whole response. Raises when it won't be.
-    # `Stream#wait_writable` waits for it after a call *or_wait*.
-    def answered?(stream : Stream, or_wait : Bool = false) : Bool
+    # Cuts responses short that no handler waits for, and whose client takes them
+    # too slowly. Returns when to look again, or nil if there are none.
+    def give_up_slow : Time::Span?
       @mutex.synchronize do
-        next true if stream.answered?
-        if failure = stream.failure
-          raise IO::Error.new(failure)
+        @look_at = nil
+        return if @finished == 0
+        now = Time.instant
+        least = @config.stall_timeout
+        slow = nil
+        @streams.each_value do |stream|
+          next unless stream.ending?
+          left = patience(stream, now)
+          left.positive? ? (least = Math.min(least, left)) : (slow ||= [] of Stream) << stream
         end
-        stream.expect_writable if or_wait
-        false
+        if slow
+          slow.each { |stream| cut_short(stream, ErrorCode::CANCEL) }
+          wake
+        end
+        @look_at = now + least
+        least
       end
+    end
+
+    # What is left of it for the client of a finished response.
+    private def patience(stream : Stream, now : Time::Instant) : Time::Span
+      pace = stream.pace ||= @config.pace
+      if before = stream.looked_at
+        pace.waited(now - before)
+      end
+      stream.looked_at = now
+      pace.moved(moved(stream))
+      pace.left
     end
 
     def open?(stream : Stream) : Bool
@@ -763,10 +800,13 @@ module HTTP2
     # Cuts a response short.
     def cancel(stream : Stream, code : ErrorCode) : Nil
       sending do
-        next unless @streams.has_key?(stream.id)
-        remove(stream, "the request was cancelled")
-        reset(stream.id, code)
+        cut_short(stream, code) if @streams.has_key?(stream.id)
       end
+    end
+
+    private def cut_short(stream : Stream, code : ErrorCode) : Nil
+      remove(stream, "the request was cancelled")
+      reset(stream.id, code)
     end
 
     # ------------------------------------------------- the connection's end
@@ -880,7 +920,6 @@ module HTTP2
     end
 
     private def end_response(stream : Stream) : Nil
-      stream.answered = true
       stream.state = stream.state.local_ended
       @resets.earn
       # a client still sending its request must stop (RFC 9113, section 8.1)
@@ -897,7 +936,8 @@ module HTTP2
     end
 
     private def remove(stream : Stream, failure : String?) : Nil
-      @streams.delete(stream.id)
+      return unless @streams.delete(stream.id)
+      @finished -= 1 if stream.ending?
       @idle_since = Time.instant if @streams.empty?
       @ready.delete(stream) if stream.queued?
       stream.queued = false

@@ -18,8 +18,14 @@ module HTTP2
       begin
         yield @left
       ensure
-        @left -= Time.instant - started
+        waited(Time.instant - started)
       end
+    end
+
+    getter left
+
+    def waited(time : Time::Span) : Nil
+      @left -= time
     end
 
     def moved(size : Int) : Nil
