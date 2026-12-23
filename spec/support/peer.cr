@@ -89,9 +89,9 @@ class Peer
 
   # The frames the server has to send now.
   def output(room = 1_000_000) : Array(Wire)
-    io = IO::Memory.new
-    @connection.take(io, room)
-    io.rewind
+    output = HTTP2::Output.new
+    @connection.take(output, room)
+    io = output.head.rewind
     frames = [] of Wire
     while frame = Wire.read?(io)
       frames << frame

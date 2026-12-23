@@ -1,6 +1,7 @@
 require "./frame"
 require "./hpack"
 require "./message"
+require "./output"
 require "./priority"
 require "./rate_limit"
 require "./server/config"
@@ -71,6 +72,8 @@ module HTTP2
     @data_sent = 0_u64
     # The memory of what waits to be sent, of all streams.
     @outgoing_memory = 0
+    # Those with something in what was taken last. For the one who takes.
+    @in_flight = [] of Stream
     # Frames to send before any DATA, in order.
     @control = IO::Memory.new
     # Answers in `@control`.
@@ -518,52 +521,71 @@ module HTTP2
 
     # --------------------------------------------------------- to the client
 
-    # Writes to *io* what can be sent now, about *room* bytes at most: the most
+    # Adds to *output* what can be sent now, about *room* bytes at most: the most
     # urgent streams first. Of those as urgent, the ones their client wants whole
     # get every other frame, one stream after the other, and the rest take turns.
-    def take(io : IO::Memory, room : Int32) : Nil
+    #
+    # `give_back` has to follow when it was sent, or never will be.
+    def take(output : Output, room : Int32) : Nil
       @mutex.synchronize do
         loop do
-          take_control(io)
-          break if io.size >= room || !take_data(io)
+          take_control(output)
+          break if output.size >= room || !take_data(output)
         end
       end
     end
 
-    private def take_control(io : IO::Memory) : Nil
+    # Gives handlers what they lent, and was in the output, back.
+    def give_back : Nil
+      return if @in_flight.empty?
+      @mutex.synchronize do
+        @in_flight.each do |stream|
+          stream.in_flight = false
+          stream.notify_writable
+        end
+        @in_flight.clear
+      end
+    end
+
+    private def take_control(output : Output) : Nil
       return if @control.size == 0
-      io.write(@control.to_slice)
+      output.head.write(@control.to_slice)
       @control.clear
       @replies = 0
       @room.give
     end
 
     # Writes one DATA frame. False when none can be sent.
-    private def take_data(io : IO::Memory) : Bool
-      @ready.take { |queue| take_data(io, queue) }
+    private def take_data(output : Output) : Bool
+      @ready.take { |queue| take_data(output, queue) }
     end
 
-    private def take_data(io : IO::Memory, queue : Deque(Stream)) : Bool
+    private def take_data(output : Output, queue : Deque(Stream)) : Bool
       queue.size.times do
         stream = queue.shift
-        size = stream.outgoing.peek(Frame::DEFAULT_MAX_SIZE).size.to_i64
+        size = stream.peek(Frame::DEFAULT_MAX_SIZE).size.to_i64
         size = Math.min(size, Math.min(stream.send_window.available, @send_window.available))
-        if size <= 0 && !stream.outgoing.empty?
+        if size <= 0 && stream.pending > 0
           # waits for the connection's window here, for its own outside
           stream.send_window.available > 0 ? queue.push(stream) : (stream.queued = false)
           next
         end
 
-        send_data(io, stream, Math.max(size, 0).to_i)
+        send_data(output, stream, Math.max(size, 0).to_i)
         return true
       end
       false
     end
 
-    private def send_data(io : IO::Memory, stream : Stream, size : Int32) : Nil
-      last = stream.ending? && size == stream.outgoing.size
-      Frame.write(io, Frame::Type::DATA, last ? Frame::Flag::END_STREAM : Frame::Flag::NONE, stream.id, stream.outgoing.peek(size))
-      stream.outgoing.skip(size)
+    private def send_data(output : Output, stream : Stream, size : Int32) : Nil
+      last = stream.ending? && size == stream.pending
+      Frame::Header.new(size, Frame::Type::DATA, last ? Frame::Flag::END_STREAM : Frame::Flag::NONE, stream.id).write(output.head)
+      if stream.outgoing.empty?
+        send_lent(output, stream, size)
+      else
+        output.head.write(stream.peek(size))
+        stream.outgoing.skip(size)
+      end
       stream.send_window.spend(size)
       @send_window.spend(size)
       stream.sent += size
@@ -572,14 +594,23 @@ module HTTP2
 
       stream.queued = false
       last ? end_response(stream) : enqueue(stream, first: stream.priority.whole?)
-      stream.notify_writable
+      # one that lent something has to wait for `give_back`
+      stream.notify_writable unless stream.in_flight?
+    end
+
+    private def send_lent(output : Output, stream : Stream, size : Int32) : Nil
+      if output.add(stream.lent[0, size]) && !stream.in_flight?
+        stream.in_flight = true
+        @in_flight << stream
+      end
+      stream.lent += size
     end
 
     # Puts a stream in the queue, if it has something to send that its window
     # allows.
     private def enqueue(stream : Stream, first : Bool = false) : Nil
       return if stream.queued? || !stream.state.sending?
-      if stream.outgoing.empty?
+      if stream.pending == 0
         return unless stream.ending?
       else
         return unless stream.send_window.available > 0
@@ -623,6 +654,32 @@ module HTTP2
       end
     end
 
+    # Takes all of *slice* without copying it: it must not change until `returned?`
+    # says so. False when that can't be.
+    def lend(stream : Stream, slice : Bytes) : Bool
+      @mutex.synchronize do
+        check_open(stream)
+        return false if stream.in_flight? || !stream.lent.empty?
+        stream.lent = slice
+        enqueue(stream)
+        true
+      end
+    end
+
+    # Whether what was lent was sent, and may be changed again. Raises when it
+    # won't be sent, but not before it may be changed. After false,
+    # `Stream#wait_writable` waits for it.
+    def returned?(stream : Stream) : Bool
+      @mutex.synchronize do
+        unless stream.in_flight?
+          raise IO::Error.new(stream.failure || "the response has ended") unless stream.state.sending?
+          return true if stream.lent.empty?
+        end
+        stream.expect_writable
+        false
+      end
+    end
+
     # How much of a response may wait to be sent when there are *more* bytes of
     # it. A frame always may: a stream never waits for another one to make room.
     private def room_for(stream : Stream, more : Int32) : Int32
@@ -656,7 +713,7 @@ module HTTP2
     # connection's, as this server chose to send others first.
     def progress(stream : Stream) : UInt64
       @mutex.synchronize do
-        held_back = stream.send_window.available <= 0 && !stream.outgoing.empty?
+        held_back = stream.send_window.available <= 0 && stream.pending > 0
         moved = held_back ? stream.sent - stream.sent_seen : @data_sent - stream.data_sent_seen
         stream.sent_seen = stream.sent
         stream.data_sent_seen = @data_sent
@@ -849,6 +906,7 @@ module HTTP2
       unread = stream.received.size
       stream.received.clear
       account(stream) { stream.outgoing.clear }
+      stream.lent = Bytes.empty
       reclaim(unread)
       stream.notify_readable
       stream.notify_writable

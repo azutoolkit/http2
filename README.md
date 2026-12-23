@@ -93,11 +93,11 @@ to the Internet.
 | `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
 | `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers; one whose handler keeps up may use three quarters of the connection's |
 | `max_connection_window_size` | 4 MiB | what the connection's window may grow to for an upload from so far away that it would wait otherwise |
-| `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
+| `send_buffer_size` | 64 KiB | response written ahead of the client, in writes below 16 KiB; writes wait above it |
 | `connection_send_buffer_size` | 512 KiB | memory for that of all responses of a connection; above it, each still gets one frame (16 KiB) |
 | `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |
 | `read_timeout` | 30 s | the rest of a frame, or of a header section |
-| `write_timeout` | 30 s | one write to the socket; also all that is left to send once a connection has ended |
+| `write_timeout` | 30 s | one write to the socket, a large one longer if the client keeps to `min_transfer_rate`; also all that is left to send once a connection has ended |
 | `stall_timeout` | 30 s | a handler waiting for the client; a silent client with requests in flight is sent a PING |
 | `min_transfer_rate` | 1024 B/s | request bodies and responses slower than this end once their waits add up to `stall_timeout`; 0 turns it off |
 | `idle_timeout` | 60 s | a connection without requests, whatever else it sends |
@@ -134,7 +134,7 @@ error. Other reasons are logged at the debug level. The logger is `http2.server`
 
 * `crystal spec`: every example of RFC 7541, appendix C, in both directions; the rules of RFC 9113 frame by frame; the
   floods and time limits above; a server over real sockets, in cleartext and TLS; and a fuzzer (`FUZZ_SECONDS=60` for a
-  longer run, `FUZZ_SEED` to repeat one).
+  longer run, `FUZZ_SEED` to repeat one). With `CRYSTAL_WORKERS=4`, on several threads.
 * A soak test: good, cancelled, stalled, slow, vanishing and misbehaving clients against a server on four threads that is
   restarted under load; no fiber, file or memory may stay behind. `crystal run --release spec/support/soak.cr -- 60`
 * [h2spec](https://github.com/summerwind/h2spec) 2.6.0 in strict mode: 147 of 147 cases, in cleartext and over TLS.
@@ -156,6 +156,10 @@ client can use the first of them at once, while a large record would keep it wai
 
 A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
 urgent one does not wait behind megabytes that are out of reach.
+
+What a handler writes in pieces of 16 KB or more is not copied: the handler waits while the system takes it from where it
+is, together with the headers of its frames (`writev`). It gets its memory back only when that is over, also when the
+request was cancelled or the client is gone. Over TLS it is copied once, as a record has to be in one piece.
 
 Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
 is given up after a second of quiet. It never moves to another connection.

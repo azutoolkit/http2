@@ -54,6 +54,7 @@ module HTTP2
         @counters.connection
         @transport.take_over
         @transport.write_timeout = @config.write_timeout
+        @transport.write_rate = @config.min_transfer_rate
         @connection.start
         spawn write
         begin
@@ -219,18 +220,17 @@ module HTTP2
       # --------------------------------------------------------- writing
 
       private def write : Nil
-        buffer = IO::Memory.new
+        output = Output.new(@transport.takes_pieces?)
         loop do
           closed = @connection.closed?
-          @connection.take(buffer, OUTPUT_SIZE)
-          if buffer.size > 0
-            @transport.write(buffer.to_slice)
-            buffer.clear
+          @connection.take(output, OUTPUT_SIZE)
+          if output.size > 0
+            send(output)
           elsif closed
             return @written.close
           else
             if @resting
-              buffer = IO::Memory.new
+              output = Output.new(@transport.takes_pieces?)
               @transport.rest_writing
               # an idle connection has no fiber for this
               return if @connection.leave_output { spawn write }
@@ -246,6 +246,14 @@ module HTTP2
         Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
         ends(:internal_error)
         give_up
+      end
+
+      private def send(output : Output) : Nil
+        @transport.write(output)
+        output.clear
+      ensure
+        # also what can't be sent
+        @connection.give_back
       end
 
       # Nothing can be sent any more: ends the fibers that wait for it.

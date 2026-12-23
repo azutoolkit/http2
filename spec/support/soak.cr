@@ -41,6 +41,7 @@ class Target
       case context.request.path
       when "/echo"  then IO.copy(context.request.body.not_nil!, context.response)
       when "/large" then context.response.write(PATTERN)
+      when "/reuse" then reuse(context.response)
       when "/slow"  then sleep 20.milliseconds; context.response.print("slow")
       when "/raise" then raise "a bug"
       else               context.response.print("hello")
@@ -55,6 +56,23 @@ class Target
     server.http2.handshake_timeout = LIMIT
     server.http2.linger_timeout = 50.milliseconds
     server
+  end
+
+  # Writes the pattern from memory that is used again as soon as it can be, also
+  # when the client is lost.
+  private def reuse(io : IO) : Nil
+    memory = Bytes.new(40_000)
+    rest = PATTERN
+    until rest.empty?
+      part = memory[0, Math.min(memory.size, rest.size)]
+      rest[0, part.size].copy_to(part)
+      begin
+        io.write(part)
+      ensure
+        memory.fill(255_u8)
+      end
+      rest += part.size
+    end
   end
 
   def stop : Nil
@@ -117,15 +135,15 @@ class Soak
       expect(response.ended? && response.text == body, how(name, client, response, body.to_slice), target)
     when 6
       name, good = "download", true
-      response = client.get("/large")
+      response = client.get({"/large", "/reuse"}.sample(random))
       expect(response.ended? && response.body.to_slice == PATTERN, how(name, client, response, PATTERN), target)
     when 7
       name = "cancelled"
-      8.times { client.reset(client.request("GET", %w(/large /slow /).sample(random))) }
+      8.times { client.reset(client.request("GET", %w(/large /reuse /slow /).sample(random))) }
       client.wait(client.request("GET", "/"))
     when 8
       name = "vanished"
-      client.request("GET", "/large")
+      client.request("GET", "/reuse")
       client.request("POST", "/echo", body: "part", end_stream: false)
       random.rand(5).times { client.read }
     when 9
@@ -136,7 +154,7 @@ class Soak
     when 10
       name = "greedy"
       client.reading = false
-      50.times { client.window_update(client.request("GET", "/large"), 1_000_000) }
+      50.times { client.window_update(client.request("GET", "/reuse"), 1_000_000) }
       20.times { client.window_update(0, 1000); client.read }
     when 11
       name = "slow"

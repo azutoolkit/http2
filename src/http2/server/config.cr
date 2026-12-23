@@ -21,7 +21,7 @@ module HTTP2
       property connection_window_size : Int32 = 1_048_576
 
       # Bytes of a response a handler may write ahead of the client. Writes wait
-      # once there are more.
+      # once there are more, and those of 16 KiB or more always do.
       property send_buffer_size : Int32 = 65_536
 
       # What `connection_window_size` may grow to for an upload from far away,
@@ -41,7 +41,8 @@ module HTTP2
       property read_timeout : Time::Span = 30.seconds
 
       # Time one write to the socket may take, and all that is left to send once
-      # the connection has ended.
+      # the connection has ended. A large write may take longer, as long as the
+      # client keeps to `min_transfer_rate`.
       property write_timeout : Time::Span = 30.seconds
 
       # Time a handler waits for the client: for more of a request body, or for
