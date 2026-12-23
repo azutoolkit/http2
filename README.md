@@ -50,6 +50,13 @@ as urgent, the ones the client can use in parts share half of the connection, an
 the other. The priority of a request with `Via`, `Forwarded` or `X-Forwarded-For` does not count: a proxy may carry several
 clients on one connection, and none may push the others back.
 
+A handler that knows better sets the same header in its response, for example for a style sheet that a browser did not
+call urgent. What it leaves out stays as the client wants it:
+
+```crystal
+context.response.headers["Priority"] = "u=1"
+```
+
 A handler can tell the client what to load before the response is ready, with 103 Early Hints:
 
 ```crystal

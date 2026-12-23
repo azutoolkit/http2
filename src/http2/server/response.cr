@@ -111,7 +111,7 @@ module HTTP2
         cookies.add_response_headers(headers) if has_cookies?
         @body.try(&.answered)
         @wrote_headers = true
-        @connection.respond(@stream, Message.response(status, headers), end_stream)
+        @connection.respond(@stream, Message.response(status, headers), end_stream, headers["Priority"]?)
       end
 
       protected def send_data(slice : Bytes) : Nil

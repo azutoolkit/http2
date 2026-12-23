@@ -91,6 +91,33 @@ describe HTTP2::Server do
       end
     {% end %}
 
+    it "say in a header how urgent they are" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        context.response.headers["Priority"] = "u=1" if context.request.path == "/style"
+        context.response.write(Bytes.new(200_000))
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address, [{4_u16, 1_000_000_u32}])
+        client.reading = false
+        image = client.responses[client.request("GET", "/image")]
+        until image.body.size == 65_535
+          client.read
+        end
+        style = client.responses[client.request("GET", "/style")]
+        # both wait for the connection's window once there are the headers
+        until style.fields.any?
+          client.read
+        end
+        style["priority"].should eq("u=1")
+        sleep 10.milliseconds
+        client.window_update(0, 50_000)
+        until style.body.size + image.body.size == 115_535
+          client.read
+        end
+        style.body.size.should eq(50_000)
+      end
+    end
+
     it "run at the same time on one connection" do
       gate = Channel(Nil).new
       handler = HTTP::Handler::HandlerProc.new do |context|

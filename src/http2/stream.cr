@@ -49,6 +49,9 @@ module HTTP2
     property! request : Message::Request
     # When its response is sent, among others.
     property priority = Priority.new
+    # What the response says about it (RFC 9218, section 8): it counts for more
+    # than what the client says, before or after.
+    property own_priority : String?
 
     # What came and was not read, and what the client may still send.
     # Without a body, that is nothing and no window.

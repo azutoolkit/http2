@@ -448,6 +448,16 @@ module HTTP2
       raise StreamError.new(header.stream_id, ErrorCode::PROTOCOL_ERROR, "stream depends on itself") if frame.dependency == header.stream_id
     end
 
+    private def prioritize(stream : Stream, priority : Priority) : Nil
+      if own = stream.own_priority
+        priority = priority.with(own)
+      end
+      queued = stream.queued?
+      @ready.delete(stream) if queued
+      stream.priority = priority
+      @ready.push(stream) if queued
+    end
+
     # A client changes its mind about a response (RFC 9218, section 7.1).
     private def receive_priority_update(header : Frame::Header, payload : Bytes) : Nil
       raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "too many PRIORITY_UPDATE frames") unless @priority_frames.spend?
@@ -458,10 +468,7 @@ module HTTP2
       priority = Priority.parse(frame.value)
       if stream = @streams[id]?
         return if forwarded?(stream.request)
-        queued = stream.queued?
-        @ready.delete(stream) if queued
-        stream.priority = priority
-        @ready.push(stream) if queued
+        prioritize(stream, priority)
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
@@ -581,10 +588,15 @@ module HTTP2
 
     # ---------------------------------------------------- from the handlers
 
-    # Sends the head of a response, or an interim one.
-    def respond(stream : Stream, fields : Message::Fields, end_stream : Bool) : Nil
+    # Sends the head of a response, or an interim one. *priority* is the value of
+    # its `Priority` field.
+    def respond(stream : Stream, fields : Message::Fields, end_stream : Bool, priority : String? = nil) : Nil
       sending do
         check_open(stream)
+        if priority
+          stream.own_priority = priority
+          prioritize(stream, stream.priority)
+        end
         @block_to_send.clear
         @encoder.encode(@block_to_send, fields)
         Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)

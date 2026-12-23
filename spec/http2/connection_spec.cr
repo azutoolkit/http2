@@ -400,6 +400,20 @@ describe HTTP2::Connection do
       peer.connection.@spare.take(65_536).should be_nil
     end
 
+    it "sends first what a response calls urgent, whatever the client says" do
+      peer = Peer.ready
+      images, styles = peer.request!(1), peer.request!(3)
+      peer.connection.respond(images, [{":status", "200"}], end_stream: false)
+      peer.connection.respond(styles, [{":status", "200"}], end_stream: false, priority: "u=1")
+      peer.output
+      [images, styles].each { |stream| peer.connection.write(stream, Bytes.new(20_000)) }
+      peer.output(room: 16_384).map(&.stream_id).should eq([3])
+      # a later word of the client counts for what the response did not say
+      peer.priority_update(3, "u=6, i")
+      styles.priority.should eq(HTTP2::Priority.new(1, true))
+      peer.output.map(&.stream_id).should eq([3, 1, 1])
+    end
+
     it "takes turns between streams" do
       peer = Peer.ready
       streams = [peer.request!(1), peer.request!(3), peer.request!(5)]

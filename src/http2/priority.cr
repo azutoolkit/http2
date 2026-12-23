@@ -17,10 +17,15 @@ module HTTP2
     # Reads a field value such as `u=1, i`. What it can't read, and members it
     # does not know, count for nothing.
     def self.parse(value : String?) : Priority
-      return new unless value
-      urgency = 3
       # a client that knows the header and leaves `i` out means false
-      incremental = false
+      value ? new(incremental: false).with(value) : new
+    end
+
+    # This one, but for what *value* says. A server may know better than the
+    # client, and says so with the same field in its response (RFC 9218,
+    # section 8).
+    def with(value : String) : Priority
+      urgency, incremental = @urgency, @incremental
       value.split(',') do |member|
         # parameters, after a semicolon, have no meaning here
         case member.partition(';')[0].strip(" \t")
@@ -30,7 +35,7 @@ module HTTP2
           urgency = member.lstrip(" \t").byte_at(2).to_i - '0'.ord
         end
       end
-      new(urgency, incremental)
+      Priority.new(urgency, incremental)
     end
 
     # Whether the response is sent to its end before others as urgent.
