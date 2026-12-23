@@ -161,6 +161,21 @@ describe HTTP2::Server do
       end
     end
 
+    it "gives each handler headers of its own" do
+      handler = ->(context : HTTP::Server::Context) do
+        headers = context.request.headers
+        context.response.print("#{context.request.path} #{headers["X-A"]} #{headers["X-User"]?}")
+        headers.get("X-A") << "3"
+        headers["X-User"] = "the first one"
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        fields = [{"x-a", "1"}, {"x-a", "2"}]
+        {"/", "/", "/b"}.each { |path| client.get(path, fields).text.should eq("#{path} 1,2 ") }
+        client.get("/", fields + [{"x-user", "other"}]).text.should eq("/ 1,2 other")
+      end
+    end
+
     it "gives the handler a body that came, whole, before the handler ran" do
       with_server do |address|
         client = connect(address)

@@ -1,4 +1,5 @@
 require "./frame"
+require "./heads"
 require "./hpack"
 require "./message"
 require "./output"
@@ -60,14 +61,10 @@ module HTTP2
       end
     end
 
-    # A request with one of these came through a proxy, whose connection may
-    # carry several clients: none may have its responses sent before the others'
-    # (RFC 9218, section 13.1).
-    FORWARDED = {"via", "forwarded", "x-forwarded-for"}
-
     @streams = {} of UInt32 => Stream
     # The fields of the header block being dealt with.
     @fields = Message::Fields.new
+    @heads = Heads.new
     @idle_since : Time::Instant = Time.instant
     # Streams with something to send that their own window allows.
     @ready = ReadyStreams.new
@@ -299,25 +296,31 @@ module HTTP2
       raise StreamError.new(id, ErrorCode::REFUSED_STREAM, "too many streams") if @streams.size >= @config.max_concurrent_streams
       return refuse_large(id, end_stream) if block.too_large?
 
-      request = well_formed(id) { Message.request(block.fields) }
-      if end_stream && request.content_length.try(&.> 0)
+      head = well_formed(id) { @heads.of(block.fields) }
+      if end_stream && head.request.content_length.try(&.> 0)
         raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
       end
 
       stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), @spare)
-      stream.request = request
-      stream.forwarded = block.fields.any? { |name, _| FORWARDED.includes?(name) }
+      stream.request = head.request
+      stream.forwarded = head.forwarded
       # a frame is newer than the header, if it came
-      early = @early_priorities.delete(id)
-      @early_priorities.reject! { |other, _| other < id } unless @early_priorities.empty?
-      if (value = request.headers["Priority"]?) || early
-        stream.priority = early || Priority.parse(value) unless stream.forwarded?
-      end
+      priority = early_priority(id) || head.priority
+      stream.priority = priority if priority && !head.forwarded
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
       @last_served = id
       @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
       stream
+    end
+
+    # The priority that came before the request, if one did. Those of requests
+    # that will never come are forgotten.
+    private def early_priority(id : UInt32) : Priority?
+      return if @early_priorities.empty?
+      priority = @early_priorities.delete(id)
+      @early_priorities.reject! { |other, _| other < id }
+      priority
     end
 
     # Answers a request whose header section is over the limit.
@@ -914,6 +917,7 @@ module HTTP2
       @mutex.synchronize do
         @block_to_send = IO::Memory.new
         @fields = Message::Fields.new
+        @heads.clear
         @streams.each_value do |stream|
           stream.received.trim
           account(stream) { stream.outgoing.trim }
