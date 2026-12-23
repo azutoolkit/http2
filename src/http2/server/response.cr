@@ -18,13 +18,14 @@ module HTTP2
 
       private NOWHERE = Nowhere.new
 
+      # Values of `Content-Length`, made once.
+      private LENGTHS = Array.new(256, &.to_s)
+
       # From this size on, what a handler writes at once is sent from where it is,
       # and the handler waits for that. Copying less costs less than the wait.
       SMALLEST_LOAN = Frame::DEFAULT_MAX_SIZE
 
       @stream_output : Output
-      # Made for the first wait: most responses never do.
-      @pace : Pace?
 
       # :nodoc:
       def initialize(@connection : Connection, @stream : Stream, @body : Body?, @config : Config, @buffers : Buffers)
@@ -77,22 +78,11 @@ module HTTP2
         @stream_output.release.try { |buffer| @buffers.give(buffer) }
       end
 
-      # Waits until the client was sent everything.
-      # :nodoc:
-      def wait : Nil
-        return if @connection.answered?(@stream)
-        # The fiber that writes takes its turn. For most responses that is
-        # enough, and costs less than to wait with a time limit.
-        let_others_run
-        until @connection.answered?(@stream, or_wait: true)
-          wait_for_client
-        end
-      end
-
       # Behind all fibers that can run now. `Fiber.yield` waits for the event loop
       # as well, which is not asked while there is something to run: under load,
       # thousands of finished responses would pile up there.
-      private def let_others_run : Nil
+      # :nodoc:
+      def self.let_others_run : Nil
         Fiber.current.enqueue
         Fiber.suspend
       end
@@ -106,7 +96,7 @@ module HTTP2
       end
 
       private def wait_for_client : Nil
-        pace = @pace ||= @config.pace
+        pace = @stream.pace ||= @config.pace
         pace.moved(@connection.progress(@stream))
         begin
           pace.wait { |left| @stream.wait_writable(left) }
@@ -128,11 +118,28 @@ module HTTP2
       end
 
       protected def send_headers(end_stream : Bool) : Nil
+        @connection.respond(@stream, head, end_stream, headers["Priority"]?)
+      end
+
+      # All there is of a response in one go, or only the head. Returns whether
+      # the *body* was sent too.
+      protected def send_whole?(body : Bytes) : Bool
+        @connection.respond(@stream, head, body, headers["Priority"]?)
+      end
+
+      private def head : Message::ResponseFields
         raise IO::Error.new("#{status.code} is not a final status") if status.informational?
         cookies.add_response_headers(headers) if has_cookies?
         @body.try(&.answered)
         @wrote_headers = true
-        @connection.respond(@stream, Message::ResponseFields.new(status, headers), end_stream, headers["Priority"]?)
+        Message::ResponseFields.new(status, headers)
+      end
+
+      # Says how long the body is, if the handler did not. Whether *size* is right.
+      protected def say_length(size : Int32) : Bool
+        return headers["Content-Length"] == size.to_s if headers.has_key?("Content-Length")
+        headers["Content-Length"] = LENGTHS[size]? || size.to_s
+        true
       end
 
       protected def send_data(slice : Bytes) : Nil
@@ -148,7 +155,7 @@ module HTTP2
       # use its memory for another client next.
       private def lend(slice : Bytes) : Bool
         return false unless @connection.lend(@stream, slice)
-        let_others_run
+        Response.let_others_run
         begin
           until @connection.returned?(@stream)
             wait_for_client
@@ -170,10 +177,9 @@ module HTTP2
         # it was returned, and not sent
       end
 
-      # The *size* of the body has to be what a handler said, if it did. Nothing
-      # is to check when it is *known*: then this server said it.
-      protected def send_end(size : Int64, known : Bool = false) : Nil
-        if !known && body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+      # The *size* of the body has to be what a handler said, if it did.
+      protected def send_end(size : Int64) : Nil
+        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
           raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
@@ -222,16 +228,13 @@ module HTTP2
         # The whole response is here: its length is known.
         private def close_unstarted : Nil
           status = @response.status
-          known = false
-          unless status.no_content? || status.not_modified? || @response.headers.has_key?("Content-Length")
-            @response.content_length = @out_count
-            known = true
-          end
+          right = !(status.no_content? || status.not_modified?) && @response.say_length(@out_count)
           @out_count = 0 unless @response.body?
 
           if @out_count > 0
+            return if right && @response.send_whole?(Slice.new(out_buffer, @out_count))
             flush
-            @response.send_end(@size, known)
+            @response.send_end(@size)
           elsif !@response.body? || @response.headers["Content-Length"] == "0"
             @response.send_headers(end_stream: true)
           else

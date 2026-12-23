@@ -37,6 +37,8 @@ module HTTP2
     # Bytes besides DATA that may wait for a client before no more is read
     # from it: see `wait_for_room`.
     MAX_CONTROL_SIZE = 262_144
+    # Bytes that may wait there before a short response has to wait its turn.
+    MAX_AT_ONCE = Frame::DEFAULT_MAX_SIZE
 
     # Signalled when there is something to `take`.
     getter output = Signal.new
@@ -70,6 +72,10 @@ module HTTP2
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
     @data_sent = 0_u64
+    # Responses that have an end the client was not sent yet: no handler waits
+    # for them any more. When those have to be looked at next.
+    @finished = 0
+    @look_at : Time::Instant?
     # The memory of what waits to be sent, of all streams.
     @outgoing_memory = 0
     # Those with something in what was taken last. For the one who takes.
@@ -295,7 +301,7 @@ module HTTP2
         raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
       end
 
-      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), ByteQueue.new(@spare))
+      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), @spare)
       stream.request = request
       stream.forwarded = block.fields.any? { |name, _| FORWARDED.includes?(name) }
       # a frame is newer than the header, if it came
@@ -525,13 +531,15 @@ module HTTP2
     # urgent streams first. Of those as urgent, the ones their client wants whole
     # get every other frame, one stream after the other, and the rest take turns.
     #
-    # `give_back` has to follow when it was sent, or never will be.
-    def take(output : Output, room : Int32) : Nil
+    # `give_back` has to follow when it was sent, or never will be. Returns whether
+    # that is the end: the connection is closed.
+    def take(output : Output, room : Int32) : Bool
       @mutex.synchronize do
         loop do
           take_control(output)
           break if output.size >= room || !take_data(output)
         end
+        @closed
       end
     end
 
@@ -586,11 +594,7 @@ module HTTP2
         output.head.write(stream.peek(size))
         stream.outgoing.skip(size)
       end
-      stream.send_window.spend(size)
-      @send_window.spend(size)
-      stream.sent += size
-      @data_sent += size
-      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
+      count_sent(stream, size)
 
       stream.queued = false
       last ? end_response(stream) : enqueue(stream, first: stream.priority.whole?)
@@ -627,15 +631,50 @@ module HTTP2
     def respond(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String? = nil) : Nil
       sending do
         check_open(stream)
-        if priority
-          stream.own_priority = priority
-          prioritize(stream, stream.priority)
-        end
-        @block_to_send.clear
-        @encoder.encode(@block_to_send, fields)
-        Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
+        send_head(stream, fields, end_stream, priority)
         end_response(stream) if end_stream
       end
+    end
+
+    private def send_head(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String?) : Nil
+      if priority
+        stream.own_priority = priority
+        prioritize(stream, stream.priority)
+      end
+      @block_to_send.clear
+      @encoder.encode(@block_to_send, fields)
+      Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
+    end
+
+    # Sends the head of a response, and with it the whole *body*, of a frame at
+    # most, if that need not wait. Returns whether it did, which ends the response.
+    def respond(stream : Stream, fields : Enumerable({String, String}), body : Bytes, priority : String? = nil) : Bool
+      sending do
+        check_open(stream)
+        send_head(stream, fields, false, priority)
+        next false unless at_once?(stream, body.size)
+        Frame.write(@control, Frame::Type::DATA, Frame::Flag::END_STREAM, stream.id, body)
+        count_sent(stream, body.size)
+        end_response(stream)
+        true
+      end
+    end
+
+    # Whether *size* bytes can be sent before all that comes later: nothing waits
+    # for its turn, and the windows allow it. As the stream ends with that, not
+    # for much: the number of streams no longer limits what waits for a client
+    # that reads nothing.
+    private def at_once?(stream : Stream, size : Int32) : Bool
+      @ready.empty? && @control.size + size <= MAX_AT_ONCE &&
+        size <= Math.min(stream.send_window.available, @send_window.available)
+    end
+
+    private def count_sent(stream : Stream, size : Int32) : Nil
+      stream.send_window.spend(size)
+      @send_window.spend(size)
+      stream.sent += size
+      @data_sent += size
+      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
     end
 
     # Takes as much of *slice* as there is room for. Returns how much: after 0,
@@ -648,7 +687,7 @@ module HTTP2
           stream.expect_writable
           return 0
         end
-        account(stream) { stream.outgoing.write(slice[0, count]) }
+        account(stream) { stream.outgoing!.write(slice[0, count]) }
         enqueue(stream)
         count
       end
@@ -704,6 +743,7 @@ module HTTP2
       @mutex.synchronize do
         check_open(stream)
         stream.ending = true
+        @finished += 1
         enqueue(stream)
       end
     end
@@ -712,26 +752,61 @@ module HTTP2
     # own when only its own window holds it back, or else all of the
     # connection's, as this server chose to send others first.
     def progress(stream : Stream) : UInt64
+      @mutex.synchronize { moved(stream) }
+    end
+
+    private def moved(stream : Stream) : UInt64
+      held_back = stream.send_window.available <= 0 && stream.pending > 0
+      moved = held_back ? stream.sent - stream.sent_seen : @data_sent - stream.data_sent_seen
+      stream.sent_seen = stream.sent
+      stream.data_sent_seen = @data_sent
+      moved
+    end
+
+    # Whether it is time for `give_up_slow`, though there is something to send.
+    def slow_ones_due? : Bool
+      return false if @finished == 0
       @mutex.synchronize do
-        held_back = stream.send_window.available <= 0 && stream.pending > 0
-        moved = held_back ? stream.sent - stream.sent_seen : @data_sent - stream.data_sent_seen
-        stream.sent_seen = stream.sent
-        stream.data_sent_seen = @data_sent
-        moved
+        return false if @finished == 0
+        now = Time.instant
+        now >= (@look_at ||= now + @config.stall_timeout)
       end
     end
 
-    # Whether the client was sent the whole response. Raises when it won't be.
-    # `Stream#wait_writable` waits for it after a call *or_wait*.
-    def answered?(stream : Stream, or_wait : Bool = false) : Bool
+    # Cuts responses short that no handler waits for, and whose client takes them
+    # too slowly. Returns when to look again, or nil if there are none.
+    def give_up_slow : Time::Span?
+      # `finish` wakes who asks here after it changed this
+      return if @finished == 0
       @mutex.synchronize do
-        next true if stream.answered?
-        if failure = stream.failure
-          raise IO::Error.new(failure)
+        @look_at = nil
+        return if @finished == 0
+        now = Time.instant
+        least = @config.stall_timeout
+        slow = nil
+        @streams.each_value do |stream|
+          next unless stream.ending?
+          left = patience(stream, now)
+          left.positive? ? (least = Math.min(least, left)) : (slow ||= [] of Stream) << stream
         end
-        stream.expect_writable if or_wait
-        false
+        if slow
+          slow.each { |stream| cut_short(stream, ErrorCode::CANCEL) }
+          wake
+        end
+        @look_at = now + least
+        least
       end
+    end
+
+    # What is left of it for the client of a finished response.
+    private def patience(stream : Stream, now : Time::Instant) : Time::Span
+      pace = stream.pace ||= @config.pace
+      if before = stream.looked_at
+        pace.waited(now - before)
+      end
+      stream.looked_at = now
+      pace.moved(moved(stream))
+      pace.left
     end
 
     def open?(stream : Stream) : Bool
@@ -763,10 +838,13 @@ module HTTP2
     # Cuts a response short.
     def cancel(stream : Stream, code : ErrorCode) : Nil
       sending do
-        next unless @streams.has_key?(stream.id)
-        remove(stream, "the request was cancelled")
-        reset(stream.id, code)
+        cut_short(stream, code) if @streams.has_key?(stream.id)
       end
+    end
+
+    private def cut_short(stream : Stream, code : ErrorCode) : Nil
+      remove(stream, "the request was cancelled")
+      reset(stream.id, code)
     end
 
     # ------------------------------------------------- the connection's end
@@ -880,7 +958,6 @@ module HTTP2
     end
 
     private def end_response(stream : Stream) : Nil
-      stream.answered = true
       stream.state = stream.state.local_ended
       @resets.earn
       # a client still sending its request must stop (RFC 9113, section 8.1)
@@ -897,7 +974,8 @@ module HTTP2
     end
 
     private def remove(stream : Stream, failure : String?) : Nil
-      @streams.delete(stream.id)
+      return unless @streams.delete(stream.id)
+      @finished -= 1 if stream.ending?
       @idle_since = Time.instant if @streams.empty?
       @ready.delete(stream) if stream.queued?
       stream.queued = false

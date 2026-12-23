@@ -2,6 +2,7 @@ require "./byte_queue"
 require "./error"
 require "./flow"
 require "./message"
+require "./pace"
 require "./priority"
 require "./signal"
 
@@ -65,7 +66,7 @@ module HTTP2
     property received_size = 0_u64
 
     # What the response has and the client did not get.
-    getter outgoing : ByteQueue
+    getter outgoing : ByteQueue = ByteQueue::NONE
     # What comes after it, in the memory of a handler that waits until it was
     # sent, and whether some of it is being sent.
     property lent = Bytes.empty
@@ -80,11 +81,13 @@ module HTTP2
     property data_sent_seen = 0_u64
     # The response ends after `outgoing` and `lent`.
     property? ending = false
+    # The patience left with the client that takes it: made for the first wait,
+    # most responses never do. And when a finished one was last looked at.
+    property pace : Pace?
+    property looked_at : Time::Instant?
     # In the connection's queue of streams with something to send.
     property? queued = false
 
-    # The client was sent the whole response.
-    property? answered = false
     # Why the stream can't be read or written any more.
     property failure : String?
 
@@ -92,7 +95,7 @@ module HTTP2
     @readable : Signal?
     @writable : Signal?
 
-    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow?, @send_window : Flow::SendWindow, @outgoing = ByteQueue.new)
+    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow?, @send_window : Flow::SendWindow, @spare : ByteQueue::Spare? = nil)
       return unless @receive_window
       @received = ByteQueue.new
     end
@@ -101,6 +104,12 @@ module HTTP2
     # can't tell: the body may have come, whole, before the handler asks.
     def body? : Bool
       !@receive_window.nil?
+    end
+
+    # The same to write to: most responses are sent without.
+    def outgoing! : ByteQueue
+      @outgoing = ByteQueue.new(@spare) if @outgoing.same?(ByteQueue::NONE)
+      @outgoing
     end
 
     # Bytes of the response that were not sent.

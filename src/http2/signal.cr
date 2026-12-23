@@ -25,11 +25,17 @@ module HTTP2
 
     # Raises `IO::TimeoutError` with *message* when it takes too long.
     def wait(timeout : Time::Span, message : String) : Nil
+      raise IO::TimeoutError.new(message) unless wait?(timeout)
+    end
+
+    # False when it takes too long.
+    def wait?(timeout : Time::Span) : Bool
       select
       when @channel.receive
         @given.set(false)
+        true
       when timeout(timeout)
-        raise IO::TimeoutError.new(message)
+        false
       end
     end
   end

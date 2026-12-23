@@ -58,11 +58,12 @@ threads mostly take turns.
 
 More than two threads are worth it only where the handlers' own work takes most of the time. All threads get their memory
 from one garbage collector, one at a time, and small responses need little else: measured on four cores, which the load
-generator shared, two threads served 1.7 times as many small responses as one, but four hardly more than one. The
-environment variable `GC_MARKERS=1` brought those four up to what two reach.
+generator shared, two threads served 1.3 times as many small responses as one, and four fewer than one. The environment
+variable `GC_MARKERS=1` brought those four up to nearly what two reach.
 
 For all cores, start several processes that share a port (`server.bind_tls(host, port, context, reuse_port: true)`). They
-share nothing, and four with one thread each served three times as many small responses as one with four threads.
+share nothing, and four with one thread each served two and a half times as many small responses as one with four threads,
+and up to five times as many with 100 requests at once.
 
 ### The order of responses
 
@@ -151,8 +152,9 @@ error. Other reasons are logged at the debug level. The logger is `http2.server`
 ## Design
 
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
-tested without a network. `HTTP2::Server` gives it one fiber that reads, one for each request, and one that writes, which
-ends when the connection is idle and is started again for the next thing to send.
+tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and others that call the handler
+for one request after the other: one, and one more for each handler that waits for something. As in HTTP/1.1, a fiber so
+serves several requests of a client. All but the one that reads end when there is nothing to do.
 
 Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the

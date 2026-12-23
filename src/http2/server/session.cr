@@ -10,7 +10,8 @@ require "./transport"
 module HTTP2
   class Server
     # Serves one connection: a fiber reads, a fiber writes while there may be
-    # something to send, and each request has a fiber of its own.
+    # something to send, and requests share others: as many as there are handlers
+    # that block, and one more.
     # :nodoc:
     class Session
       # About how much is written to the socket at once.
@@ -18,15 +19,26 @@ module HTTP2
       # How long the client may be quiet before the memory that only makes it
       # faster is given up.
       QUIET_TIME = 1.second
+      # How long handlers are called one after the other before other connections
+      # have their turn.
+      TURN = 1.millisecond
+      # How many of them may begin before the first response is sent.
+      GATHERED = 8
       # How long the client gets to answer that it knows this server is leaving.
       NOTICE_TIMEOUT = 1.second
 
       @transport : Transport
       @remote_address : Socket::Address?
       @local_address : Socket::Address?
-      # Requests that wait for a handler to return.
+      # Requests no handler was called for yet.
       @waiting = Deque(Stream).new
+      # Fibers that call handlers, and whether one of them is yet to begin.
       @running = 0
+      @coming = false
+      # Since when this connection lets nobody else run, if more requests wait, and
+      # whether it has to now.
+      @turn_began : Time::Instant?
+      @turn_over = false
       # Whether it was given up, and nothing came since.
       @resting = false
       # Why the connection ended: the first reason there was.
@@ -225,12 +237,16 @@ module HTTP2
       private def write : Nil
         output = Output.new(@transport.takes_pieces?)
         loop do
-          closed = @connection.closed?
-          @connection.take(output, OUTPUT_SIZE)
+          let_requests_begin
+          closed = @connection.take(output, OUTPUT_SIZE)
           if output.size > 0
             send(output)
+            @connection.give_up_slow if @connection.slow_ones_due?
           elsif closed
             return @written.close
+          elsif left = @connection.give_up_slow
+            # until then nobody else watches the client
+            @connection.output.wait?(left)
           else
             if @resting
               output = Output.new(@transport.takes_pieces?)
@@ -249,6 +265,16 @@ module HTTP2
         Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
         ends(:internal_error)
         give_up
+      end
+
+      # What several handlers write goes out together. One after the other, fibers
+      # begin with the requests that came: those that are next go first.
+      private def let_requests_begin : Nil
+        GATHERED.times do
+          # without the lock: nothing depends on it
+          return unless @coming && !@turn_over
+          Response.let_others_run
+        end
       end
 
       private def send(output : Output) : Nil
@@ -270,31 +296,80 @@ module HTTP2
 
       private def dispatch(stream : Stream) : Nil
         @counters.request
+        help = @mutex.synchronize do
+          # those cancelled while they waited will never run
+          @waiting.reject! { |waiting| !@connection.open?(waiting) } if @waiting.size >= @config.max_concurrent_streams
+          @waiting.push(stream)
+          needs_fiber?
+        end
+        start_fiber if help
+      end
+
+      private def start_fiber : Nil
+        spawn { handle_waiting }
+      end
+
+      # Whether to start another fiber for the requests that wait: the next one is
+      # on its way before a handler runs, which may block. Called with the lock held.
+      private def needs_fiber? : Bool
+        return false if @coming || @waiting.empty? || @running >= @config.max_concurrent_streams
+        @coming = true
+        @running += 1
+        true
+      end
+
+      # Handles one request after the other, as long as there are any and it is
+      # this connection's turn.
+      private def handle_waiting : Nil
+        # As long as fibers can run, nobody asks the event loop what came for other
+        # connections. This does, and no other fiber starts meanwhile.
+        Fiber.yield if @mutex.synchronize { @turn_over }
         @mutex.synchronize do
-          if @running >= @config.max_concurrent_streams
-            # those cancelled while they waited will never run
-            @waiting.reject! { |waiting| !@connection.open?(waiting) }
-            @waiting.push(stream)
-            return
-          end
-          @running += 1
+          @coming = @turn_over = false
+          # that this one runs means that others could
+          @turn_began = nil
         end
-        start(stream)
+        while stream = next_waiting
+          handle(stream)
+        end
+      rescue ex
+        # a fault of the log, or of this server: others go on
+        leave
+        raise ex
       end
 
-      private def dispatch_waiting : Nil
+      private def next_waiting : Stream?
+        help = false
         stream = @mutex.synchronize do
-          loop do
+          @turn_over ||= turn_over?
+          until @turn_over
             waiting = @waiting.shift?
-            break waiting if waiting.nil? || @connection.open?(waiting)
-          end.tap { |found| @running -= 1 unless found }
+            break if waiting.nil? || @connection.open?(waiting)
+          end
+          help = needs_fiber? if waiting
+          waiting
         end
-        start(stream) if stream
+        start_fiber if help
+        leave unless stream
+        stream
       end
 
-      private def start(stream : Stream) : Nil
-        # the block form makes one closure, `spawn handle(stream)` two
-        spawn { handle(stream) }
+      private def turn_over? : Bool
+        if @waiting.size < 2
+          @turn_began = nil
+          return false
+        end
+        now = Time.instant
+        now - (@turn_began ||= now) > TURN
+      end
+
+      # Leaves what waits to another fiber.
+      private def leave : Nil
+        help = @mutex.synchronize do
+          @running -= 1
+          needs_fiber?
+        end
+        start_fiber if help
       end
 
       private def handle(stream : Stream) : Nil
@@ -307,15 +382,12 @@ module HTTP2
         response = Response.new(@connection, stream, body, @config, @buffers)
         context = HTTP::Server::Context.new(request, response, remote_address: @remote_address, local_address: @local_address)
         Log.with_context { call(context, response, stream) }
-        response.wait
       rescue ex : IO::Error
         Log.debug(exception: ex) { "HTTP/2 response not sent" }
         @connection.cancel(stream, ErrorCode::CANCEL)
       rescue ex
         Log.error(exception: ex) { "Unhandled exception" }
         @connection.cancel(stream, ErrorCode::INTERNAL_ERROR)
-      ensure
-        dispatch_waiting
       end
 
       private def call(context : HTTP::Server::Context, response : Response, stream : Stream) : Nil
