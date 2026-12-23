@@ -386,6 +386,31 @@ describe HTTP2::Server do
       end
     end
 
+    it "are as long as the client was told" do
+      handler = ->(context : HTTP::Server::Context) do
+        headers = context.response.headers
+        case context.request.path
+        when "/lower" then headers["content-length"] = "4"
+        when "/twice" then headers["Content-Length"] = ["4", "4"]
+        when "/late"  then context.response.content_length = 10
+        end
+        context.response.print("some")
+        context.response.flush unless context.request.path == "/lower"
+        # nobody hears of this any more
+        headers["Content-Length"] = "4"
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address)
+        # in one piece, and by the header that is there then
+        response = client.get("/lower")
+        {response.fields, response.text, response.ended?}.should eq({[{":status", "200"}, {"content-length", "4"}], "some", true})
+        response = client.get("/")
+        {response["content-length"]?, response.text, response.ended?}.should eq({nil, "some", true})
+        client.get("/late").reset.should eq(Code::INTERNAL_ERROR)
+        client.get("/twice").reset.should eq(Code::INTERNAL_ERROR)
+      end
+    end
+
     it "end in an error when the handler fails" do
       with_server do |address|
         client = connect(address)
@@ -482,7 +507,7 @@ describe HTTP2::Server do
       10.times { client.get("/") }
       alone = allocated(theirs, client, 1000, at_once: 1)
       together = allocated(theirs, client, 1000, at_once: 10)
-      Math.max(alone, together).should be < 1_750
+      Math.max(alone, together).should be < 1_500
       theirs.close
       done.receive
     end
