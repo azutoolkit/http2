@@ -141,8 +141,8 @@ client can use the first of them at once, while a large record would keep it wai
 A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
 urgent one does not wait behind megabytes that are out of reach.
 
-Memory that is used over and over, for responses and for what is written, stays with its connection and is given up after
-a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations
+Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
+is given up after a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations
 and takes the time, next to those of another revision.
 
 The defences and the scheduling owe ideas, not code, to four implementations worth reading: Rust's
