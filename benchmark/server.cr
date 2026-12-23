@@ -28,6 +28,8 @@ server = HTTP::Server.new do |context|
   when "/allocated"
     # bytes allocated since the start
     response.print GC.stats.total_bytes
+  when "/collections"
+    response.print GC.prof_stats.gc_no
   else
     response.content_type = "text/plain"
     response.print "Hello, World!"

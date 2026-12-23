@@ -2,7 +2,7 @@
 # Measures the server of this checkout and, to compare, the one of a git revision:
 #
 #     benchmark/run [REVISION]
-#     PARTS="counted timed idle" benchmark/run [REVISION]
+#     PARTS="counted timed tail idle" benchmark/run [REVISION]
 #
 # Needs h2load (nghttp2), valgrind and openssl, and Linux. Instructions and bytes
 # allocated hardly change from one run to the next; CPU time and speed do, so
@@ -12,7 +12,7 @@ cd "$(dirname "$0")/.."
 work=$(mktemp -d)
 trap 'kill $(jobs -p) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$work"' EXIT
 
-parts=" ${PARTS:-counted timed idle} "
+parts=" ${PARTS:-counted timed tail idle} "
 servers=(new)
 if [ $# -gt 0 ]; then
   servers=(old new)
@@ -135,6 +135,40 @@ for case in "${timed[@]}"; do
   done
   for server in "${servers[@]}"; do
     printf '%-30s %-4s %6d %6d\n' "$name" "$server" "${cpu[$server]}" "${wall[$server]}"
+  done
+done
+fi
+
+if [[ $parts == *" tail "* ]]; then
+echo "== 100,000 small from 50 clients, 10 at a time, on 1 and 4 threads (medians of 5):"
+echo "   microseconds for 99% and 99.9% of the requests; garbage collections, and the longest in microseconds"
+median() { sort -n | sed -n 3p; }
+# the nearest rank of $1 per mille
+rank() { cut -f3 "$work/requests" | sort -n | sed -n "$((100000 * $1 / 1000))p"; }
+for threads in 1 4; do
+  for server in "${servers[@]}"; do rm -f "$work/$server".*; done
+  for _ in 1 2 3 4 5; do
+    for server in "${servers[@]}"; do
+      start "$server" http env CRYSTAL_WORKERS=$threads
+      load -n 10000 -c 10 -m 10 "$url/"
+      before=$(curl -s "$url/collections")
+      rm -f "$work/requests"
+      load -n 100000 -c 50 -m 10 --log-file="$work/requests" "$url/"
+      echo $(($(curl -s "$url/collections") - before)) >>"$work/$server.collections"
+      stop
+      rank 990 >>"$work/$server.990"
+      rank 999 >>"$work/$server.999"
+    done
+  done
+  for server in "${servers[@]}"; do
+    # its own run: the collector writes a lot, which takes time
+    start "$server" http env CRYSTAL_WORKERS=$threads GC_PRINT_STATS=1 GC_LOG_FILE="$work/gc"
+    load -n 100000 -c 50 -m 10 "$url/"
+    stop
+    longest=$(sed -n 's/^World-stopped marking took \([0-9]*\) ms \([0-9]*\) ns.*/\1 \2/p' "$work/gc" | awk '{ns = $1 * 1000 + $2 / 1000; if (ns > most) most = ns} END {printf "%d", most}')
+    printf '%s thread(s) %-4s %6d %6d %6d %6d\n' "$threads" "$server" "$(median <"$work/$server.990")" \
+      "$(median <"$work/$server.999")" "$(median <"$work/$server.collections")" "$longest"
+    rm -f "$work/gc"
   done
 done
 fi
