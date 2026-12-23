@@ -37,6 +37,8 @@ module HTTP2
     # Bytes besides DATA that may wait for a client before no more is read
     # from it: see `wait_for_room`.
     MAX_CONTROL_SIZE = 262_144
+    # Bytes that may wait there before a short response has to wait its turn.
+    MAX_AT_ONCE = Frame::DEFAULT_MAX_SIZE
 
     # Signalled when there is something to `take`.
     getter output = Signal.new
@@ -299,7 +301,7 @@ module HTTP2
         raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
       end
 
-      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), ByteQueue.new(@spare))
+      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), @spare)
       stream.request = request
       stream.forwarded = block.fields.any? { |name, _| FORWARDED.includes?(name) }
       # a frame is newer than the header, if it came
@@ -590,11 +592,7 @@ module HTTP2
         output.head.write(stream.peek(size))
         stream.outgoing.skip(size)
       end
-      stream.send_window.spend(size)
-      @send_window.spend(size)
-      stream.sent += size
-      @data_sent += size
-      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
+      count_sent(stream, size)
 
       stream.queued = false
       last ? end_response(stream) : enqueue(stream, first: stream.priority.whole?)
@@ -631,15 +629,50 @@ module HTTP2
     def respond(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String? = nil) : Nil
       sending do
         check_open(stream)
-        if priority
-          stream.own_priority = priority
-          prioritize(stream, stream.priority)
-        end
-        @block_to_send.clear
-        @encoder.encode(@block_to_send, fields)
-        Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
+        send_head(stream, fields, end_stream, priority)
         end_response(stream) if end_stream
       end
+    end
+
+    private def send_head(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String?) : Nil
+      if priority
+        stream.own_priority = priority
+        prioritize(stream, stream.priority)
+      end
+      @block_to_send.clear
+      @encoder.encode(@block_to_send, fields)
+      Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
+    end
+
+    # Sends the head of a response, and with it the whole *body*, of a frame at
+    # most, if that need not wait. Returns whether it did, which ends the response.
+    def respond(stream : Stream, fields : Enumerable({String, String}), body : Bytes, priority : String? = nil) : Bool
+      sending do
+        check_open(stream)
+        send_head(stream, fields, false, priority)
+        next false unless at_once?(stream, body.size)
+        Frame.write(@control, Frame::Type::DATA, Frame::Flag::END_STREAM, stream.id, body)
+        count_sent(stream, body.size)
+        end_response(stream)
+        true
+      end
+    end
+
+    # Whether *size* bytes can be sent before all that comes later: nothing waits
+    # for its turn, and the windows allow it. As the stream ends with that, not
+    # for much: the number of streams no longer limits what waits for a client
+    # that reads nothing.
+    private def at_once?(stream : Stream, size : Int32) : Bool
+      @ready.empty? && @control.size + size <= MAX_AT_ONCE &&
+        size <= Math.min(stream.send_window.available, @send_window.available)
+    end
+
+    private def count_sent(stream : Stream, size : Int32) : Nil
+      stream.send_window.spend(size)
+      @send_window.spend(size)
+      stream.sent += size
+      @data_sent += size
+      @update_credit = Math.min(@update_credit + UPDATES_PER_FRAME, MAX_UPDATE_CREDIT)
     end
 
     # Takes as much of *slice* as there is room for. Returns how much: after 0,
@@ -652,7 +685,7 @@ module HTTP2
           stream.expect_writable
           return 0
         end
-        account(stream) { stream.outgoing.write(slice[0, count]) }
+        account(stream) { stream.outgoing!.write(slice[0, count]) }
         enqueue(stream)
         count
       end

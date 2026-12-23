@@ -18,6 +18,9 @@ module HTTP2
 
       private NOWHERE = Nowhere.new
 
+      # Values of `Content-Length`, made once.
+      private LENGTHS = Array.new(256, &.to_s)
+
       # From this size on, what a handler writes at once is sent from where it is,
       # and the handler waits for that. Copying less costs less than the wait.
       SMALLEST_LOAN = Frame::DEFAULT_MAX_SIZE
@@ -115,11 +118,28 @@ module HTTP2
       end
 
       protected def send_headers(end_stream : Bool) : Nil
+        @connection.respond(@stream, head, end_stream, headers["Priority"]?)
+      end
+
+      # All there is of a response in one go, or only the head. Returns whether
+      # the *body* was sent too.
+      protected def send_whole?(body : Bytes) : Bool
+        @connection.respond(@stream, head, body, headers["Priority"]?)
+      end
+
+      private def head : Message::ResponseFields
         raise IO::Error.new("#{status.code} is not a final status") if status.informational?
         cookies.add_response_headers(headers) if has_cookies?
         @body.try(&.answered)
         @wrote_headers = true
-        @connection.respond(@stream, Message::ResponseFields.new(status, headers), end_stream, headers["Priority"]?)
+        Message::ResponseFields.new(status, headers)
+      end
+
+      # Says how long the body is, if the handler did not. Whether *size* is right.
+      protected def say_length(size : Int32) : Bool
+        return headers["Content-Length"] == size.to_s if headers.has_key?("Content-Length")
+        headers["Content-Length"] = LENGTHS[size]? || size.to_s
+        true
       end
 
       protected def send_data(slice : Bytes) : Nil
@@ -157,10 +177,9 @@ module HTTP2
         # it was returned, and not sent
       end
 
-      # The *size* of the body has to be what a handler said, if it did. Nothing
-      # is to check when it is *known*: then this server said it.
-      protected def send_end(size : Int64, known : Bool = false) : Nil
-        if !known && body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+      # The *size* of the body has to be what a handler said, if it did.
+      protected def send_end(size : Int64) : Nil
+        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
           raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
@@ -209,16 +228,13 @@ module HTTP2
         # The whole response is here: its length is known.
         private def close_unstarted : Nil
           status = @response.status
-          known = false
-          unless status.no_content? || status.not_modified? || @response.headers.has_key?("Content-Length")
-            @response.content_length = @out_count
-            known = true
-          end
+          right = !(status.no_content? || status.not_modified?) && @response.say_length(@out_count)
           @out_count = 0 unless @response.body?
 
           if @out_count > 0
+            return if right && @response.send_whole?(Slice.new(out_buffer, @out_count))
             flush
-            @response.send_end(@size, known)
+            @response.send_end(@size)
           elsif !@response.body? || @response.headers["Content-Length"] == "0"
             @response.send_headers(end_stream: true)
           else

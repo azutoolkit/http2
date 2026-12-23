@@ -514,6 +514,58 @@ describe HTTP2::Connection do
     end
   end
 
+  describe "a short response that is there as a whole" do
+    ok = [{":status", "200"}]
+
+    it "is sent at once" do
+      peer = Peer.ready
+      stream = peer.request!(1)
+      peer.connection.respond(stream, ok, "Hello".to_slice).should be_true
+      peer.connection.open?(stream).should be_false
+      peer.said.should eq(["HEADERS 1", "DATA 1 5 END"])
+      peer.window_update(0, 2_147_483_647 - 65_535 + 5)
+      expect_connection_error(HTTP2::ErrorCode::FLOW_CONTROL_ERROR) { peer.window_update(0, 1) }
+    end
+
+    it "waits for the windows" do
+      { {4, 0}, {1, 65_535} }.each do |on, window|
+        peer = Peer.new
+        peer.settings({4, on == 1 ? 1_000_000 : 4})
+        peer.output
+        if on == 1
+          first = peer.request!(1)
+          peer.connection.write(first, Bytes.new(window))
+          peer.output
+        end
+        stream = peer.request!(3)
+        peer.connection.respond(stream, ok, "Hello".to_slice).should be_false
+        peer.said.should eq(["HEADERS 3"])
+        peer.connection.open?(stream).should be_true
+      end
+    end
+
+    it "does not go before others that wait" do
+      peer = Peer.ready
+      long = peer.request!(1)
+      peer.respond(long)
+      peer.connection.write(long, Bytes.new(10))
+      short = peer.request!(3)
+      peer.connection.respond(short, ok, "Hello".to_slice).should be_false
+      peer.connection.write(short, "Hello".to_slice)
+      peer.connection.finish(short)
+      peer.said.should eq(["HEADERS 1", "HEADERS 3", "DATA 1 10", "DATA 3 5 END"])
+    end
+
+    it "waits when the client reads too little: their number has no other limit" do
+      peer = Peer.new(max_concurrent_streams: 1)
+      peer.settings({4, 1_000_000})
+      peer.window_update(0, 10_000_000)
+      peer.output
+      sent = (0...100).count { |i| (stream = peer.request(1 + 2 * i)) && peer.connection.respond(stream, ok, Bytes.new(1000)) }
+      sent.should be_close(16, 1)
+    end
+  end
+
   describe "priorities" do
     it "send the most urgent response first" do
       peer = Peer.ready
