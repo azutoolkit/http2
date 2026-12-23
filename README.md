@@ -56,10 +56,10 @@ thread waiting.
 Resizing the default execution context instead hardly helps, for HTTP/1.1 no more than here: as of Crystal 1.22, its
 threads mostly take turns.
 
-More than two threads are worth it only where the handlers' own work, or sending large responses, takes most of the time.
-All threads get their memory from one garbage collector, one at a time, and small responses need little else: measured on
-four cores with small responses, two threads served 1.7 times as many as one, but four hardly more than one. The environment
-variable `GC_MARKERS=1` brought those four up to what two reach.
+More than two threads are worth it only where the handlers' own work takes most of the time. All threads get their memory
+from one garbage collector, one at a time, and small responses need little else: measured on four cores, which the load
+generator shared, two threads served 1.7 times as many small responses as one, but four hardly more than one. The
+environment variable `GC_MARKERS=1` brought those four up to what two reach.
 
 For all cores, start several processes that share a port (`server.bind_tls(host, port, context, reuse_port: true)`). They
 share nothing, and four with one thread each served three times as many small responses as one with four threads.
