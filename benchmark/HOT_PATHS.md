@@ -2,7 +2,8 @@
 
 Where the server spends its time under `h2load`, what was tried to make it twice as fast, and what that gave. Read at
 `cac99fb` (0.2.1). The changes were prototypes, and their diffs are
-[at the end](#the-prototypes). Only G was made since, with a spec: `Session#let_handlers_read`.
+[at the end](#the-prototypes). [What became of them](#what-became-of-them) says which were made since; the numbers here are
+from before that.
 
 ## The answer
 
@@ -107,8 +108,7 @@ of 7 gave 1.75x, which was luck.
 - **D** gives up the error for locking twice: it would hang instead.
 - **E** keeps 64 pairs of strings and a table of 2 KB for each connection. **With all prototypes an idle connection took more
   memory**: 21 KB became 29 KB, and 58 KB became 65 KB over TLS (medians of 3; single runs differ by up to 10 KB). Which of them it is
-  was not looked into. This has to be solved first: allocate the table with the first response that has headers, and drop it when the
-  connection rests.
+  was not looked into. This had to be solved first, see [what became of them](#what-became-of-them).
 - **B** and **E** read `HTTP::Headers`' `@hash`, which is not public.
 - **F** belongs in Crystal, not in this shard.
 
@@ -166,17 +166,26 @@ Do not read much into the numbers for downloads in cleartext. Even with a client
   changes (1.12x to 1.27x for requests that come together). Crystal has no option for it. `benchmark/profile` shows the way: bitcode, `opt`, `llc`, link. It is for whoever builds the
   application, not for a shard.
 
-## In which order
+## What became of them
 
-1. **G**, by itself: small and safe. Done.
-2. **A**, the largest, with the specs above written first.
-3. **E**, once its table does not cost idle connections anything.
-4. **C** and **D** together.
-5. **B**, reviewed as a change to the defences.
-6. **F**, to Crystal.
+What was made is not the prototype: see the commit.
 
-Each is a change of its own. Measure it with `benchmark/run origin/master`, and look at `counted` first: it can see 2%, the
-clock here can't.
+| | | |
+|---|---|---|
+| A | **Not made** | See below |
+| B | In 0.2.2 (347befc) | In another way: the header section of a client is checked once, `heads.cr` |
+| C, D | In 0.2.2 (3eac6aa) | One lock for each frame, and `HTTP2.lock`, which checks its owner only without `--release` |
+| E | [Pull request 12](https://github.com/azutoolkit/http2/pull/12) | The table is made with a connection's ninth response and dropped when it rests, so idle connections cost what they did |
+| F | Not proposed to Crystal yet | |
+| G | After 0.2.2 (6d02579) | `Session#let_handlers_read` |
+
+**A should stay out**, also in part. A trial on the code of 0.2.2 used only the stream again, never the response. That gave
+about 1.06x for small responses, 20 at a time. A handler that gives up on a worker in another thread was enough to break it:
+the worker had read which stream to write to, and waited for the connection's lock while that stream became the one of another
+request. With a pause at that place, to make it likely, 23,331 of 442,800 answers to other requests carried the worker's
+header. Without A there were none. Whoever tries it again has to check under the lock whose stream it is.
+
+Measure a change with `benchmark/run origin/master`, and look at `counted` first: it can see 2%, the clock here can't.
 
 ## What was checked
 
