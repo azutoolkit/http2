@@ -5,7 +5,8 @@ class HTTP::Server
   # The threads that serve connections, over HTTP/1.1 as well: each connection
   # stays on one. With 1, they are served where the server listens. With more,
   # handlers of several connections run at the same time. Set it before the server
-  # listens: `Fiber::ExecutionContext.default_workers_count` is one for each core.
+  # listens. Two help; more do not where responses are small, as all threads share
+  # one garbage collector: several processes with `reuse_port` use all cores.
   getter threads : Int32 = 1
   @lanes : Array(HTTP2::Server::Lane)?
 

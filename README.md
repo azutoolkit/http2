@@ -45,7 +45,7 @@ program exits, call `server.http2_server.shutdown` after it.
 ### Several cores
 
 ```crystal
-server.threads = Fiber::ExecutionContext.default_workers_count # one for each core, or CRYSTAL_WORKERS
+server.threads = 2
 ```
 
 Each connection, over HTTP/1.1 too, is then served by one of as many threads: the one with the fewest. Set it before the
@@ -54,8 +54,15 @@ connection do not: one connection uses one core at most, and a handler that comp
 thread waiting.
 
 Resizing the default execution context instead hardly helps, for HTTP/1.1 no more than here: as of Crystal 1.22, its
-threads mostly take turns. Several processes that share a port
-(`server.bind_tls(host, port, context, reuse_port: true)`) were faster still when measured, and share nothing.
+threads mostly take turns.
+
+More than two threads are worth it only where the handlers' own work takes most of the time. All threads get their memory
+from one garbage collector, one at a time, and small responses need little else: measured on four cores, which the load
+generator shared, two threads served 1.7 times as many small responses as one, but four hardly more than one. The
+environment variable `GC_MARKERS=1` brought those four up to what two reach.
+
+For all cores, start several processes that share a port (`server.bind_tls(host, port, context, reuse_port: true)`). They
+share nothing, and four with one thread each served three times as many small responses as one with four threads.
 
 ### The order of responses
 
