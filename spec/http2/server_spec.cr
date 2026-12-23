@@ -5,6 +5,7 @@ require "../support/certificate"
 require "../support/client"
 
 private alias Code = HTTP2::ErrorCode
+private alias Ending = HTTP2::Server::Ending
 private alias Type = HTTP2::Frame::Type
 private alias Flag = HTTP2::Frame::Flag
 
@@ -321,7 +322,7 @@ describe HTTP2::Server do
 
   describe "a bug below the connection" do
     it "ends it with a reason when reading fails" do
-      with_faulty_connection do |client, socket, ended|
+      with_faulty_connection do |client, socket, ended, server|
         client.get("/").text.should eq("hello")
         Log.capture("http2.server") do |logs|
           socket.fail_to_read = true
@@ -330,11 +331,12 @@ describe HTTP2::Server do
           logs.check(:error, /while reading/)
         end
         ended.receive
+        server.stats.ended[Ending::InternalError].should eq(1)
       end
     end
 
     it "ends it, and the handlers, when writing fails" do
-      with_faulty_connection do |client, socket, ended|
+      with_faulty_connection do |client, socket, ended, server|
         client.get("/").text.should eq("hello")
         Log.capture("http2.server") do |logs|
           socket.fail_to_write = true
@@ -343,6 +345,7 @@ describe HTTP2::Server do
           client.request("GET", "/")
           ended.receive
           logs.check(:error, /while writing/)
+          server.stats.ended[Ending::InternalError].should eq(1)
         end
         client.drain
       end
@@ -555,6 +558,86 @@ describe HTTP2::Server do
     end
   end
 
+  describe "#stats" do
+    it "says how many connections and requests there were, and why connections ended" do
+      quick = config do |config|
+        config.handshake_timeout = config.read_timeout = 100.milliseconds
+        config.stall_timeout = 50.milliseconds
+        config.idle_timeout = 200.milliseconds
+      end
+      handler = HTTP::Handler::HandlerProc.new { |context| sleep 1.second if context.request.path == "/slow" }
+      with_server(quick, handler) do |address, server|
+        stats = -> { server.http2_server.stats }
+        ended = ->(ending : Ending, count : Int32) do
+          eventually { stats.call.ended[ending] == count }
+          eventually { stats.call.open == 0 }
+          stats.call.ended.values.sum.should eq(stats.call.connections)
+        end
+        stats.call.ended.values.sum.should eq(0)
+
+        client = connect(address)
+        2.times { client.get("/") }
+        stats.call.open.should eq(1)
+        client.io.close
+        ended.call(Ending::ClientLeft, 1)
+        stats.call.requests.should eq(2)
+
+        connect(address).tap(&.get("/")).drain
+        ended.call(Ending::Idle, 1)
+
+        # no settings, half a frame, no answer to a PING
+        connect(address, start: false).io.tap { |io| io << HTTP2::PREFACE }.gets_to_end
+        ended.call(Ending::Timeout, 1)
+        connect(address).io.tap { |io| io.write(Bytes[0, 0]) }.gets_to_end
+        ended.call(Ending::Timeout, 2)
+        silent = connect(address)
+        silent.request("GET", "/slow")
+        eventually { stats.call.ended[Ending::Timeout] == 3 }
+
+        connect(address).tap(&.send(Type::DATA, 0_u8, 1, Bytes.new(1))).drain
+        ended.call(Ending::ProtocolError, 1)
+        stats.call.ended[Ending::Flood].should eq(0)
+      end
+    end
+
+    it "counts those ended by a shutdown" do
+      with_server do |address, server|
+        connect(address).get("/")
+        server.http2_server.shutdown(50.milliseconds)
+        server.http2_server.stats.ended[Ending::Shutdown].should eq(1)
+      end
+    end
+
+    it "counts floods, and logs one of many" do
+      with_server(config { |config| config.control_burst = 10 }) do |address, server|
+        Log.capture("http2.server", :warn) do |logs|
+          3.times do
+            client = connect(address)
+            pings = IO::Memory.new
+            20.times { HTTP2::Frame.write(pings, Type::PING, 0_u8, 0_u32, Bytes.new(8)) }
+            client.io.write(pings.to_slice)
+            client.drain
+          end
+          eventually { server.http2_server.stats.ended[Ending::Flood] == 3 }
+          logs.check(:warn, /Disconnected 127\.0\.0\.1:\d+ for a flood: too many frames without use$/)
+          logs.empty
+        end
+      end
+    end
+
+    it "says how many floods were not logged" do
+      counters = HTTP2::Server::Counters.new
+      now = Time.instant
+      Log.capture("http2.server") do |logs|
+        5.times { |i| counters.flood(nil, "pings", now + i.seconds) }
+        counters.flood(nil, "pings", now + 10.seconds)
+        logs.check(:warn, "Disconnected an HTTP/2 client for a flood: pings")
+        logs.check(:warn, "Disconnected an HTTP/2 client for a flood: pings (and 4 more since the last time)")
+        logs.empty
+      end
+    end
+  end
+
   describe "#shutdown" do
     it "lets requests end, and takes no more" do
       entered = Channel(Nil).new
@@ -716,7 +799,7 @@ private def with_faulty_connection(config : HTTP2::Server::Config = HTTP2::Serve
       socket.close
       ended.send(nil)
     end
-    yield client, socket, ended
+    yield client, socket, ended, server
     client.io.close
   end
 end

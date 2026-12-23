@@ -4,6 +4,7 @@ require "../pace"
 require "./body"
 require "./request"
 require "./response"
+require "./stats"
 require "./transport"
 
 module HTTP2
@@ -28,10 +29,12 @@ module HTTP2
       @running = 0
       # Whether it was given up, and nothing came since.
       @resting = false
+      # Why the connection ended: the first reason there was.
+      @ending : Ending?
       @written = Channel(Nil).new
       @done = Channel(Nil).new
 
-      def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config)
+      def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config, @counters : Counters = Counters.new)
         @transport = Transport.new(io)
         begin
           @remote_address = io.remote_address if io.responds_to?(:remote_address)
@@ -47,27 +50,43 @@ module HTTP2
 
       # Returns when the connection has ended. The socket is still open.
       def run : Nil
+        @counters.connection
         @transport.take_over
         @transport.write_timeout = @config.write_timeout
         @connection.start
         spawn write
         begin
           read
+          ends(:client_left)
         rescue ex : ConnectionError
           Log.debug { "HTTP/2 connection error: #{ex.code}: #{ex.message}" }
+          @counters.flood(@remote_address, ex.message) if ends(ex.code.enhance_your_calm? ? Ending::Flood : Ending::ProtocolError).flood?
           @connection.fail(ex)
         rescue ex : IO::Error | OpenSSL::Error
           Log.debug(exception: ex) { "HTTP/2 connection lost" }
+          lost(ex)
         rescue ex
           Log.error(exception: ex) { "Unhandled exception while reading from an HTTP/2 connection" }
+          ends(:internal_error)
           @connection.close(ErrorCode::INTERNAL_ERROR)
         end
         @connection.close
         wait_for_writer
         @transport.linger(@config.linger_timeout)
       ensure
+        @counters.ended(ends(:internal_error))
         @connection.close
         @done.close
+      end
+
+      # Notes why the connection ends, unless there was a reason already, which
+      # may have caused this one. Returns the first.
+      private def ends(ending : Ending) : Ending
+        @mutex.synchronize { @ending ||= ending }
+      end
+
+      private def lost(error : Exception) : Nil
+        ends(error.is_a?(IO::TimeoutError) ? Ending::Timeout : Ending::ClientLeft)
       end
 
       # Once the connection has ended, a client may not take what is left of it
@@ -84,6 +103,7 @@ module HTTP2
       # Lets the client finish what it began, for *timeout* at most.
       def shutdown(timeout : Time::Span) : Nil
         deadline = Time.instant + timeout
+        ends(:shutdown)
         @connection.prepare_to_leave
         return if ended?(within: Math.min(timeout, NOTICE_TIMEOUT))
 
@@ -156,15 +176,26 @@ module HTTP2
               rest
               next
             end
-            raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "unfinished header block") if block_deadline
-            raise ConnectionError.new(ErrorCode::SETTINGS_TIMEOUT, "no SETTINGS") unless @connection.ready?
+            too_late(ErrorCode::PROTOCOL_ERROR, "unfinished header block") if block_deadline
+            too_late(ErrorCode::SETTINGS_TIMEOUT, "no SETTINGS") unless @connection.ready?
             # requests may have ended, or begun, during the wait
             next if @connection.idle_since != idle_since
-            return false if idle_since
+            if idle_since
+              ends(:idle)
+              return false
+            end
             # the client may just be waiting for its response, or be gone
-            return false unless @connection.ping
+            unless @connection.ping
+              ends(:timeout)
+              return false
+            end
           end
         end
+      end
+
+      private def too_late(code : ErrorCode, message : String) : NoReturn
+        ends(:timeout)
+        raise ConnectionError.new(code, message)
       end
 
       private def rest : Nil
@@ -195,9 +226,11 @@ module HTTP2
         end
       rescue ex : IO::Error | OpenSSL::Error
         Log.debug(exception: ex) { "HTTP/2 connection lost" }
+        lost(ex)
         give_up
       rescue ex
         Log.error(exception: ex) { "Unhandled exception while writing to an HTTP/2 connection" }
+        ends(:internal_error)
         give_up
       ensure
         @written.close
@@ -212,6 +245,7 @@ module HTTP2
       # -------------------------------------------------------- handling
 
       private def dispatch(stream : Stream) : Nil
+        @counters.request
         @mutex.synchronize do
           if @running >= @config.max_concurrent_streams
             # those cancelled while they waited will never run

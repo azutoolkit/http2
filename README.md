@@ -85,6 +85,21 @@ to the Internet.
 | `max_queued_replies` | 1000 | answers waiting for a client that does not read |
 | `require_adequate_tls?` | true | refuse what RFC 9113, section 9.2, calls inadequate |
 
+## Statistics
+
+`HTTP2::Server#stats` counts the connections and requests served, and why connections ended: the client left, was
+idle, was too slow, broke the protocol or caused a flood; the server was shut down; or there was an internal error.
+
+```crystal
+stats = server.http2_server.stats
+stats.open                                   # connections now
+stats.requests                               # since the start
+stats.ended[HTTP2::Server::Ending::Flood]    # connections
+```
+
+A client disconnected for a flood is logged as a warning, one every ten seconds at most, and an internal error as an
+error. Other reasons are logged at the debug level. The logger is `http2.server`.
+
 ## What is not implemented
 
 * A client. The specs have a small one.
@@ -111,6 +126,9 @@ tested without a network. `HTTP2::Server` gives it one fiber that reads, one tha
 Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
 kernel does the encryption (`SSL_OP_ENABLE_KTLS`, off by default): keep the server on one thread then.
+
+A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
+urgent one does not wait behind megabytes that are out of reach.
 
 Memory that is used over and over, for responses and for what is written, stays with its connection and is given up after
 a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations

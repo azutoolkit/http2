@@ -2,6 +2,7 @@ require "../http2"
 require "http/server"
 require "./server/config"
 require "./server/session"
+require "./server/stats"
 
 module HTTP2
   # Serves HTTP/2 connections with a handler of the standard library's
@@ -19,6 +20,7 @@ module HTTP2
 
     @handler : HTTP::Handler | HTTP::Handler::HandlerProc
     @sessions = Set(Session).new
+    @counters = Counters.new
     @leaving = false
 
     def initialize(@handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config = Config.new)
@@ -32,7 +34,7 @@ module HTTP2
     # Serves a client that speaks HTTP/2 on *io*, from the connection preface to
     # the end. *io* is left open.
     def serve(io : IO) : Nil
-      session = Session.new(io, @handler, @config)
+      session = Session.new(io, @handler, @config, @counters)
       leaving = @mutex.synchronize do
         @sessions << session
         @leaving
@@ -48,6 +50,12 @@ module HTTP2
     # Connections being served.
     def connections : Int32
       @mutex.synchronize { @sessions.size }
+    end
+
+    # What this server did so far, and why connections ended: for a page or a
+    # log that shows how it is doing.
+    def stats : Stats
+      @counters.stats(connections)
     end
 
     # Tells every client to send no more requests, and returns once those in
