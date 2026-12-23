@@ -60,6 +60,8 @@ module HTTP2
     FORWARDED = {"via", "forwarded", "x-forwarded-for"}
 
     @streams = {} of UInt32 => Stream
+    # The fields of the header block being dealt with.
+    @fields = Message::Fields.new
     @idle_since : Time::Instant = Time.instant
     # Streams with something to send that their own window allows.
     @ready = ReadyStreams.new
@@ -256,7 +258,7 @@ module HTTP2
     private def receive_block(id : UInt32, bytes : Bytes, end_stream : Bool, dependency : UInt32?) : Stream?
       # decoded whatever becomes of it, or the next block could not be
       block = begin
-        @decoder.decode(bytes, @config.max_header_list_size)
+        @decoder.decode(bytes, @config.max_header_list_size, @fields)
       rescue ex : HPACK::Error
         raise ConnectionError.new(ErrorCode::COMPRESSION_ERROR, ex.message || "invalid header block")
       end
@@ -270,6 +272,8 @@ module HTTP2
         on_closed_stream(id)
         nil
       end
+    ensure
+      @fields.clear
     end
 
     private def open(id : UInt32, block : HPACK::Decoder::Block, end_stream : Bool, dependency : UInt32?) : Stream?
@@ -587,7 +591,7 @@ module HTTP2
 
     # Sends the head of a response, or an interim one. *priority* is the value of
     # its `Priority` field.
-    def respond(stream : Stream, fields : Message::Fields, end_stream : Bool, priority : String? = nil) : Nil
+    def respond(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String? = nil) : Nil
       sending do
         check_open(stream)
         if priority
@@ -767,6 +771,7 @@ module HTTP2
     def rest : Nil
       @mutex.synchronize do
         @block_to_send = IO::Memory.new
+        @fields = Message::Fields.new
         @streams.each_value do |stream|
           stream.received.trim
           account(stream) { stream.outgoing.trim }

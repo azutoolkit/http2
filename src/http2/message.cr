@@ -85,25 +85,38 @@ module HTTP2
       headers
     end
 
-    # The fields of a response.
-    def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
-      # what `HTTP::Headers` has to go through them makes an array of every value
-      fields = Array({String, String}).new(headers.@hash.size + 1)
-      fields << {":status", STATUSES[status.code - 100]? || status.code.to_s}
-      headers.@hash.each do |key, values|
-        name = lowercase(key.name)
-        next if CONNECTION_FIELDS.includes?(name)
-        case values
-        in String        then fields << {name, trim(values)}
-        in Array(String) then values.each { |value| fields << {name, trim(value)} }
+    # The fields of a response, without a list of them. Nothing here may raise:
+    # an encoder that stops within a block has lost its peer.
+    struct ResponseFields
+      include Enumerable({String, String})
+
+      def initialize(@status : HTTP::Status, @headers : HTTP::Headers)
+      end
+
+      def each(& : {String, String} ->) : Nil
+        yield({":status", STATUSES[@status.code - 100]? || @status.code.to_s})
+        # what `HTTP::Headers` has to go through them makes an array of every value
+        @headers.@hash.each do |key, values|
+          name = Message.lowercase(key.name)
+          next if CONNECTION_FIELDS.includes?(name)
+          case values
+          in String        then yield({name, Message.trim(values)})
+          in Array(String) then values.each { |value| yield({name, Message.trim(value)}) }
+          end
         end
       end
+    end
+
+    # The same as a list.
+    def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
+      fields = Fields.new(headers.@hash.size + 1)
+      ResponseFields.new(status, headers).each { |field| fields << field }
       fields
     end
 
     # Most names are written like `Content-Type`. The usual ones are not made
     # again; a hash of more names costs more than it saves.
-    private def self.lowercase(name : String) : String
+    protected def self.lowercase(name : String) : String
       case name
       when "Content-Type"   then return "content-type"
       when "Content-Length" then return "content-length"
@@ -120,7 +133,7 @@ module HTTP2
       0x41 <= byte <= 0x5a
     end
 
-    private def self.trim(value : String) : String
+    protected def self.trim(value : String) : String
       return value if value.empty? || !(space?(value.byte_at(0)) || space?(value.byte_at(value.bytesize - 1)))
       value.strip(" \t")
     end

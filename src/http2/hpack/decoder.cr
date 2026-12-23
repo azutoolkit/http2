@@ -20,12 +20,13 @@ module HTTP2::HPACK
     end
 
     # Decodes *block*, whose fields may count for *max_size* bytes: each for its
-    # name, its value and 32 bytes.
+    # name, its value and 32 bytes. They are put into *fields*, which is emptied
+    # first, so that one list can do for many blocks.
     #
     # Raises `Error` when it is not a valid header block; the connection is lost.
-    def decode(block : Bytes, max_size : Int32 = Int32::MAX) : Block
+    def decode(block : Bytes, max_size : Int32 = Int32::MAX, fields = Array({String, String}).new(12)) : Block
       reader = Reader.new(block)
-      fields = Array({String, String}).new(12)
+      fields.clear
       size = 0_i64
       started = false
 

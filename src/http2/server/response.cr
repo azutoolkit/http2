@@ -90,7 +90,7 @@ module HTTP2
       # It may be done several times, until the response begins.
       def early_hints(headers : HTTP::Headers) : Nil
         raise IO::Error.new("Headers already sent") if started? || closed?
-        @connection.respond(@stream, Message.response(HTTP::Status::EARLY_HINTS, headers), end_stream: false)
+        @connection.respond(@stream, Message::ResponseFields.new(HTTP::Status::EARLY_HINTS, headers), end_stream: false)
       end
 
       private def wait_for_client : Nil
@@ -120,7 +120,7 @@ module HTTP2
         cookies.add_response_headers(headers) if has_cookies?
         @body.try(&.answered)
         @wrote_headers = true
-        @connection.respond(@stream, Message.response(status, headers), end_stream, headers["Priority"]?)
+        @connection.respond(@stream, Message::ResponseFields.new(status, headers), end_stream, headers["Priority"]?)
       end
 
       protected def send_data(slice : Bytes) : Nil

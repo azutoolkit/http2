@@ -398,6 +398,19 @@ describe HTTP2::Connection do
       expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
     end
 
+    it "keeps no field of a header block, whatever becomes of it" do
+      peer = Peer.ready(max_header_list_size: 1000)
+      secret = {"authorization", "secret"}
+      stream = peer.request!(1, Peer::POST + [secret], end_stream: false)
+      stream.request.headers["Authorization"].should eq("secret")
+      peer.connection.@fields.should be_empty
+      peer.request(1, [secret])                                              # trailers
+      peer.request(3, Peer::GET + [secret, {"X", "1"}]).should be_nil        # malformed
+      peer.request(5, Peer::GET + [secret, {"x", "1" * 1000}]).should be_nil # over the limit
+      peer.connection.@fields.should be_empty
+      peer.request!(7).request.headers.has_key?("Authorization").should be_false
+    end
+
     it "makes little for a request and its response" do
       peer = Peer.ready
       peer.window_update(0, 10_000_000)
