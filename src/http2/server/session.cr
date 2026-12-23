@@ -1,6 +1,7 @@
 require "http/server/context"
 require "log"
 require "./body"
+require "./input"
 require "./request"
 require "./response"
 require "./stats"
@@ -35,6 +36,7 @@ module HTTP2
 
       def initialize(io : IO, @handler : HTTP::Handler | HTTP::Handler::HandlerProc, @config : Config, @counters : Counters = Counters.new)
         @transport = Transport.new(io)
+        @input = Input.new(@transport)
         begin
           @remote_address = io.remote_address if io.responds_to?(:remote_address)
           @local_address = io.local_address if io.responds_to?(:local_address)
@@ -133,31 +135,27 @@ module HTTP2
           raise ConnectionError.new(ErrorCode::INADEQUATE_SECURITY, "TLS version or cipher suite")
         end
 
-        preface = Bytes.new(PREFACE.bytesize)
-        return unless @transport.read(preface, @started + @config.handshake_timeout)
-        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "invalid connection preface") unless preface == PREFACE.to_slice
+        return unless @input.fetch(PREFACE.bytesize) { @started + @config.handshake_timeout }
+        raise ConnectionError.new(ErrorCode::PROTOCOL_ERROR, "invalid connection preface") unless @input.take(PREFACE.bytesize) == PREFACE.to_slice
 
-        bytes = Bytes.new(Frame::HEADER_SIZE)
-        buffer = Bytes.empty
         until @connection.finished?
-          return unless wait_for_frame(bytes)
-          deadline = Time.instant + @config.read_timeout
-          return unless @transport.read(bytes + 1, deadline)
-          header = Frame::Header.parse(bytes)
+          return unless wait_for_frame
+          deadline = nil
+          return unless @input.fetch(Frame::HEADER_SIZE) { deadline ||= Time.instant + @config.read_timeout }
+          header = Frame::Header.parse(@input.take(Frame::HEADER_SIZE))
           @connection.check(header)
-          buffer = Bytes.new(Math.max(header.length, 1024)) if header.length > buffer.size
-          payload = buffer[0, header.length]
-          return unless @transport.read(payload, deadline)
+          return unless @input.fetch(header.length) { deadline ||= Time.instant + @config.read_timeout }
 
-          if stream = @connection.receive(header, payload)
+          if stream = @connection.receive(header, @input.take(header.length))
             dispatch(stream)
           end
           @connection.wait_for_room
         end
       end
 
-      # Reads the first byte of a frame. False when the connection should end.
-      private def wait_for_frame(bytes : Bytes) : Bool
+      # Waits for the first byte of a frame. False when the connection should end.
+      private def wait_for_frame : Bool
+        return true unless @input.empty?
         block_deadline = Time.instant + @config.read_timeout if @connection.in_header_block?
         loop do
           idle_since = @connection.idle_since
@@ -167,7 +165,7 @@ module HTTP2
           deadline ||= Time.instant + @config.stall_timeout
           rest_at = Time.instant + QUIET_TIME unless @resting
           begin
-            read = @transport.read(bytes[0, 1], rest_at ? Math.min(rest_at, deadline) : deadline)
+            read = @input.fetch(1) { rest_at ? Math.min(rest_at, deadline) : deadline }
             @resting = false
             return read
           rescue IO::TimeoutError
@@ -200,6 +198,7 @@ module HTTP2
       private def rest : Nil
         @resting = true
         @buffers.clear
+        @input.rest
         @connection.rest
       end
 

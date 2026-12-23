@@ -82,17 +82,13 @@ module HTTP2
         io.write_timeout = span if io.responds_to?(:write_timeout=)
       end
 
-      # Fills *slice* before *deadline*. False when the client is gone.
-      def read(slice : Bytes, deadline : Time::Instant) : Bool
-        until slice.empty?
-          left = deadline - Time.instant
-          raise IO::TimeoutError.new("read timed out") unless left.positive?
-          self.read_timeout = left
-          count = (@tls || @io).read(slice)
-          return false if count == 0
-          slice += count
-        end
-        true
+      # Reads what there is, and waits until *deadline* when there is nothing.
+      # Returns 0 when the client is gone.
+      def read(slice : Bytes, deadline : Time::Instant) : Int32
+        left = deadline - Time.instant
+        raise IO::TimeoutError.new("read timed out") unless left.positive?
+        self.read_timeout = left
+        (@tls || @io).read(slice)
       end
 
       # Sends *slice*.
