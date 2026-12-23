@@ -9,6 +9,9 @@ require "../src/http2/server"
 CHUNK   = Bytes.new(65_536, 'x'.ord.to_u8)
 HEADERS = Array.new(30) { |i| {"X-Field-#{i}", "value #{i}"} }
 
+# The threads it runs on: one, unless it is told how many.
+Fiber::ExecutionContext.default.resize(Fiber::ExecutionContext.default_workers_count) if ENV["CRYSTAL_WORKERS"]?
+
 server = HTTP::Server.new do |context|
   request, response = context.request, context.response
   case request.path
