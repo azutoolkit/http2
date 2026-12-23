@@ -1,0 +1,169 @@
+#!/bin/bash
+# Shows where the server of this checkout spends its time, for one kind of load:
+#
+#     benchmark/profile CASE
+#
+# CASE: small, one (at a time), small-tls, headers, 100k, download, download-tls,
+# upload or upload-tls. Two tools look at the same load:
+#
+# - `perf` samples the clock: the share of time of each function, and of the
+#   kernel, the garbage collector, OpenSSL and libc. For the kernel's part, and for
+#   its names, it has to be root's.
+# - LLVM's instrumentation counts how often each Crystal function is entered, for
+#   each request or MB. It counts exactly: fibers do not confuse it.
+#
+# Needs Linux, h2load (nghttp2), perf, openssl, and the clang, llvm and compiler-rt
+# of the LLVM version that `crystal --version` names. What it measures is in
+# benchmark/HOT_PATHS.md; `benchmark/run` tells whether a change made it better.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null || true; wait 2>/dev/null || true; rm -rf "$work"' EXIT
+
+windows="-w 24 -W 24"
+body="-d $work/10mb"
+# SCHEME|UNITS|h2load's options|path|unit
+case ${1:-} in
+  small) load="http|200000|-n 200000 -c 10 -m 20|/|request" ;;
+  one) load="http|50000|-n 50000 -c 10 -m 1|/|request" ;;
+  small-tls) load="https|200000|-n 200000 -c 10 -m 20|/|request" ;;
+  headers) load="http|100000|-n 100000 -c 10 -m 20|/headers|request" ;;
+  100k) load="http|10000|-n 10000 -c 4 -m 5 $windows|/bytes?n=100000|request" ;;
+  download) load="http|2000|-n 10 -c 1 $windows|/bytes?n=200000000|MB" ;;
+  download-tls) load="https|1000|-n 5 -c 1 $windows|/bytes?n=200000000|MB" ;;
+  upload) load="http|600|-n 60 -c 1 -m 1 $body|/upload|MB" ;;
+  upload-tls) load="https|400|-n 40 -c 1 -m 1 $body|/upload|MB" ;;
+  *) sed -n '2,/^set /{/^#/s/^# \{0,1\}//p}' "$0" >&2; exit 64 ;;
+esac
+IFS='|' read -r scheme units options path unit <<<"$load"
+
+version=$(crystal --version | sed -n 's/^LLVM: \([0-9]*\).*/\1/p')
+llvm=/usr/lib/llvm-$version/bin
+[ -x "$llvm/opt" ] || llvm=$(dirname "$(command -v opt || echo /none/opt)")
+for tool in "$llvm/opt" "$llvm/llc" "$llvm/clang" "$llvm/llvm-profdata" h2load perf openssl; do
+  command -v "$tool" >/dev/null || { echo "no $tool (LLVM $version)" >&2; exit 69; }
+done
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -keyout "$work/key.pem" -out "$work/cert.pem" 2>/dev/null
+head -c 10000000 /dev/zero >"$work/10mb"
+
+# ------------------------------------------------------------- the two servers
+
+# Frame pointers, for the stacks. Not `--debug`: Crystal does not optimize a
+# program built with that, which makes it five times slower.
+crystal build --release --frame-pointers always benchmark/server.cr -o "$work/sampled" &
+
+# The same program as one module that LLVM has not optimized yet, its pass that
+# counts, and then what `--release` does. What came before is forgotten on SIGUSR1.
+cat >"$work/reset.cr" <<'CRYSTAL'
+lib LibProfile
+  fun reset = __llvm_profile_reset_counters : Void
+end
+
+Signal::USR1.trap { LibProfile.reset }
+CRYSTAL
+link=$(CRYSTAL_CACHE_DIR=$work/cache crystal build "$work/reset.cr" benchmark/server.cr -Drelease --single-module -O0 \
+  --emit llvm-bc --cross-compile --target "$("$llvm/llvm-config" --host-target 2>/dev/null || "$llvm/clang" -dumpmachine)" -o "$work/counted")
+"$llvm/opt" -passes='default<O3>' -pgo-kind=pgo-instr-gen-pipeline -pgo-instrument-entry "$work/counted.bc" -o "$work/counted.opt.bc"
+"$llvm/llc" -O3 -filetype=obj -relocation-model=pic "$work/counted.opt.bc" -o "$work/counted.o"
+libraries=$(eval "echo $(sed -E 's/^cc [^ ]+ -o [^ ]+ //' <<<"$link")")
+# shellcheck disable=SC2086
+"$llvm/clang" -fprofile-generate "$work/counted.o" -o "$work/counted" $libraries
+wait
+for server in sampled counted; do [ -x "$work/$server" ]; done
+
+# ----------------------------------------------------------------- the load
+
+# With four processors or more, the server and its client do not share any.
+server_on=() client_on=()
+if [ "$(nproc)" -ge 4 ]; then
+  server_on=(taskset -c 0)
+  client_on=(taskset -c "2-$(($(nproc) - 1))")
+fi
+
+# start NAME: sets pid and url
+start() {
+  local files=()
+  [ "$scheme" = https ] && files=("$work/cert.pem" "$work/key.pem")
+  LLVM_PROFILE_FILE="$work/%p.profraw" "${server_on[@]}" "$work/$1" "${files[@]}" >"$work/$1.port" 2>/dev/null &
+  pid=$!
+  until [ -s "$work/$1.port" ]; do sleep 0.05; done
+  url=$scheme://127.0.0.1:$(cat "$work/$1.port")$path
+}
+
+stop() { kill "$pid"; wait "$pid" 2>/dev/null || true; }
+
+load() {
+  # shellcheck disable=SC2086
+  "${client_on[@]}" h2load $options "$url" | grep -q ' 0 failed, 0 errored, 0 timeout' || { echo "h2load $options failed" >&2; exit 1; }
+}
+
+start counted
+load
+kill -USR1 "$pid"
+sleep 0.2
+load
+stop # writes the counts
+"$llvm/llvm-profdata" merge -o "$work/profile" "$work"/*.profraw
+"$llvm/llvm-profdata" show --all-functions --counts "$work/profile" |
+  awk -v units="$units" '
+    /^  [^ ].*:$/ { name = substr($0, 3, length($0) - 3); sub(/^[^;]*;/, "", name) }
+    # the first block of a function is its entry
+    /^    Block counts: \[/ { first = $3; gsub(/[^0-9]/, "", first); print "count\t" first / units "\t" name }' >"$work/counts"
+awk -F '\t' '$2 > 0 { some = 1 } END { exit !some }' "$work/counts" || { echo "no counts were written" >&2; exit 1; }
+
+start sampled
+load
+(while load; do :; done) &
+loads=$!
+sleep 0.2
+perf record -q -e cpu-clock -F 4000 -g -p "$pid" -o "$work/samples" -- sleep 4 2>/dev/null
+kill "$loads"
+stop
+perf script -i "$work/samples" -F ip,sym,dso --no-inline 2>/dev/null >"$work/stacks"
+
+awk -F '\t' -v case="$1" -v unit="$unit" '
+  FILENAME ~ /counts$/ { calls[$3] = $2; next }
+  # one stack after the other, the innermost function first, an empty line between
+  $0 == "" { depth = 0; next }
+  {
+    line = $0
+    sub(/^[ \t]*[0-9a-f]+ /, "", line)
+    where = line; sub(/^.* \(/, "", where)
+    name = line; sub(/ \([^(]*\)$/, "", name)
+    if (depth++ > 0) next
+    if (where ~ /kernel|vdso/) part = "kernel"
+    else if (name ~ /^GC_/ || where ~ /libgc/) part = "collector"
+    else if (where ~ /libcrypto|libssl/) part = "OpenSSL"
+    else if (where ~ /libc\./) part = "libc"
+    else if (name ~ /HTTP2::/) part = "http2"
+    else part = "Crystal"
+    all++; parts[part]++; self[part "\t" name]++
+  }
+  END {
+    print "== " case ": where the time goes"
+    sort = "sort -t\"\t\" -k1,1nr"
+    for (part in parts) printf "%5.1f%%\t%s\n", 100 * parts[part] / all, part | sort
+    close(sort)
+    print "\n== share of time, times entered per " unit ", function (http2, Crystal)"
+    top = sort " | head -n 30"
+    for (key in self) {
+      split(key, field, "\t")
+      if (field[1] != "http2" && field[1] != "Crystal") continue
+      printf "%5.1f%%\t%9s\t%s\n", 100 * self[key] / all, field[2] in calls ? sprintf("%.2f", calls[field[2]]) : "-", field[2] | top
+    }
+    close(top)
+    print "\n== share of time (the rest)"
+    rest = sort " | head -n 20"
+    for (key in self) {
+      split(key, field, "\t")
+      if (field[1] == "http2" || field[1] == "Crystal") continue
+      printf "%5.1f%%\t%-9s\t%s\n", 100 * self[key] / all, field[1], field[2] | rest
+    }
+    close(rest)
+  }' "$work/counts" "$work/stacks"
+
+echo
+echo "== entered most often, per $unit"
+sort -t"$(printf '\t')" -k2,2gr "$work/counts" | awk -F '\t' 'NR <= 30 { printf "%9.2f\t%s\n", $2, $3 }'
