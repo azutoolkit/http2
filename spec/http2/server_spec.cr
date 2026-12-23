@@ -53,6 +53,16 @@ private def allocated(io : IO, client : Client, count : Int32, at_once : Int32) 
   (GC.stats.total_bytes - before).to_i64 // count
 end
 
+private class FullDisk < Log::Backend
+  def initialize
+    super(:direct)
+  end
+
+  def write(entry : Log::Entry)
+    raise "no space left"
+  end
+end
+
 # Yields a client whose connection is served by the only fiber that runs at a time.
 private def in_one_lane(server : HTTP2::Server, &) : Nil
   ours, theirs = UNIXSocket.pair
@@ -819,6 +829,31 @@ describe HTTP2::Server do
           client.io.write(requests.to_slice)
           ids.map { |id| client.wait(id).status }.should eq([500, 200] * 3)
         end
+      end
+    end
+
+    it "are served after one whose failure could not even be logged" do
+      config = HTTP2::Server::Config.new
+      config.max_concurrent_streams = 1
+      failing = Channel(Nil).new(1)
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        if context.request.path == "/fail"
+          failing.send(nil)
+          raise "oops: this and the next error are part of a spec"
+        end
+        context.response.print("done")
+      end
+      disk = FullDisk.new
+      Log.builder.bind("http2.server", :error, disk)
+      begin
+        in_one_lane(HTTP2::Server.new(handler, config)) do |client|
+          failed = client.request("GET", "/fail")
+          failing.receive
+          client.reset(failed)
+          client.get("/").text.should eq("done")
+        end
+      ensure
+        Log.builder.unbind("http2.server", :error, disk)
       end
     end
 
