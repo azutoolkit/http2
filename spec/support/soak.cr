@@ -28,13 +28,15 @@ class Target
   getter addresses : Array(Socket::IPAddress)
   property? leaving = false
 
-  def initialize
-    @servers = Array.new(2) { make }
+  # Its connections stay on one of the server's *threads*, or move between those
+  # of one context.
+  def initialize(threads : Int32)
+    @servers = Array.new(2) { make(threads) }
     @addresses = [@servers[0].bind_tcp("127.0.0.1", 0), @servers[1].bind_tls("127.0.0.1", 0, Certificate.context)]
     @servers.each { |server| THREADS.spawn { server.listen } }
   end
 
-  private def make : HTTP::Server
+  private def make(threads : Int32) : HTTP::Server
     server = HTTP::Server.new do |context|
       case context.request.path
       when "/echo"  then IO.copy(context.request.body.not_nil!, context.response)
@@ -44,6 +46,7 @@ class Target
       else               context.response.print("hello")
       end
     end
+    server.threads = threads
     server.http2_cleartext = true
     server.http2.stall_timeout = LIMIT
     server.http2.read_timeout = LIMIT
@@ -62,13 +65,14 @@ class Target
 end
 
 class Soak
+  @rounds = 0
   getter served = 0
   getter failures = Hash(String, Int32).new(0)
   getter visits = Hash(String, Int32).new(0)
 
   def round(length : Time::Span) : Nil
     ends = Time.instant + length
-    target = Target.new
+    target = Target.new((@rounds += 1).odd? ? 1 : 4)
     clients = WaitGroup.new
     40.times do |i|
       clients.spawn do

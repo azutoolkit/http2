@@ -42,6 +42,21 @@ preface ("prior knowledge") get HTTP/2.
 `server.close` tells HTTP/2 clients to open no more requests and serves those in flight. To wait for them before the
 program exits, call `server.http2_server.shutdown` after it.
 
+### Several cores
+
+```crystal
+server.threads = Fiber::ExecutionContext.default_workers_count # one for each core, or CRYSTAL_WORKERS
+```
+
+Each connection, over HTTP/1.1 too, is then served by one of as many threads: the one with the fewest. Set it before the
+server listens. Handlers of different connections run at the same time, so what they share needs a lock. Those of one
+connection do not: one connection uses one core at most, and a handler that computes for long keeps the others of its
+thread waiting.
+
+Resizing the default execution context instead hardly helps, for HTTP/1.1 no more than here: as of Crystal 1.22, its
+threads mostly take turns. Several processes that share a port
+(`server.bind_tls(host, port, context, reuse_port: true)`) are faster still, as they share no garbage collector.
+
 ### The order of responses
 
 Clients say what they need first with the `Priority` header and PRIORITY_UPDATE frames

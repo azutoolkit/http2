@@ -1,6 +1,7 @@
 require "../http2"
 require "http/server"
 require "./server/config"
+require "./server/lane"
 require "./server/session"
 require "./server/stats"
 

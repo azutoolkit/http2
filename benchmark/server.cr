@@ -9,9 +9,6 @@ require "../src/http2/server"
 CHUNK   = Bytes.new(65_536, 'x'.ord.to_u8)
 HEADERS = Array.new(30) { |i| {"X-Field-#{i}", "value #{i}"} }
 
-# The threads it runs on: one, unless it is told how many.
-Fiber::ExecutionContext.default.resize(Fiber::ExecutionContext.default_workers_count) if ENV["CRYSTAL_WORKERS"]?
-
 server = HTTP::Server.new do |context|
   request, response = context.request, context.response
   case request.path
@@ -37,6 +34,17 @@ server = HTTP::Server.new do |context|
     response.content_type = "text/plain"
     response.print "Hello, World!"
   end
+end
+
+# The threads it runs on: one, unless it is told how many. Revisions before 0.2.0
+# know no better than to resize the context.
+if ENV["CRYSTAL_WORKERS"]?
+  threads = Fiber::ExecutionContext.default_workers_count
+  {% if HTTP::Server.has_method?(:threads=) %}
+    server.threads = threads
+  {% else %}
+    Fiber::ExecutionContext.default.resize(threads)
+  {% end %}
 end
 
 if certificate = ARGV[0]?

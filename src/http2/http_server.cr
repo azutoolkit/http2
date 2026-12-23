@@ -2,6 +2,19 @@
 # TLS handshake get it, the others get HTTP/1.1, on the same port and with the
 # same handlers.
 class HTTP::Server
+  # The threads that serve connections, over HTTP/1.1 as well: each connection
+  # stays on one. With 1, they are served where the server listens. With more,
+  # handlers of several connections run at the same time. Set it before the server
+  # listens: `Fiber::ExecutionContext.default_workers_count` is one for each core.
+  getter threads : Int32 = 1
+  @lanes : Array(HTTP2::Server::Lane)?
+
+  def threads=(@threads : Int32) : Int32
+    raise ArgumentError.new("a server needs a thread") if threads < 1
+    raise ArgumentError.new("this program was built without threads") if threads > 1 && !HTTP2::Server::Lane::POSSIBLE
+    threads
+  end
+
   # What HTTP/2 clients are allowed. Set it before the server listens.
   property http2 : HTTP2::Server::Config = HTTP2::Server::Config.new
 
@@ -15,6 +28,18 @@ class HTTP::Server
   def bind_tls(host : String, port : Int32, context : OpenSSL::SSL::Context::Server, reuse_port : Bool = false) : Socket::IPAddress
     context.alpn_protocol = "h2"
     previous_def
+  end
+
+  def listen : Nil
+    # not for the first connections to make, which may come on several threads
+    http2_server
+    @lanes = threads > 1 ? HTTP2::Server::Lane.first(threads) : nil
+    previous_def
+  end
+
+  protected def dispatch(io)
+    return previous_def unless lanes = @lanes
+    HTTP2::Server::Lane.run(lanes) { handle_client(io) }
   end
 
   # Takes no more connections. HTTP/2 clients are told, and served for
