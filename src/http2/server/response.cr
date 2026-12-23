@@ -17,6 +17,8 @@ module HTTP2
       end
 
       private NOWHERE = Nowhere.new
+      # Nothing uses it: `Output` below takes its place.
+      private UNUSED = HTTP::Server::Response::Output.new(NOWHERE)
 
       # Values of `Content-Length`, made once.
       private LENGTHS = Array.new(256, &.to_s)
@@ -27,10 +29,24 @@ module HTTP2
 
       @stream_output : Output
 
+      private LENGTH   = HTTP::Headers::Key.new("Content-Length")
+      private PRIORITY = HTTP::Headers::Key.new("Priority")
+
+      # What the client is told about the body and about the response, set with
+      # its head.
+      @length : String?
+      @priority : String?
+
       # :nodoc:
       def initialize(@connection : Connection, @stream : Stream, @body : Body?, @config : Config, @buffers : Buffers)
+        @io = NOWHERE
+        @version = "HTTP/2.0"
+        @headers = HTTP::Headers.new
+        @status = :ok
+        @wrote_headers = false
+        # `super` would make one for each response
+        @output = @original_output = UNUSED
         @stream_output = uninitialized Output
-        super(NOWHERE, "HTTP/2.0")
         @output = @stream_output = Output.new(self)
       end
 
@@ -118,13 +134,25 @@ module HTTP2
       end
 
       protected def send_headers(end_stream : Bool) : Nil
-        @connection.respond(@stream, head, end_stream, headers["Priority"]?)
+        look
+        @connection.respond(@stream, head, end_stream, @priority)
       end
 
       # All there is of a response in one go, or only the head. Returns whether
-      # the *body* was sent too.
+      # the *body* was sent too. `say_length` comes before it.
       protected def send_whole?(body : Bytes) : Bool
-        @connection.respond(@stream, head, body, headers["Priority"]?)
+        @connection.respond(@stream, head, body, @priority)
+      end
+
+      # Finds the two in one pass, which costs less than to look up one.
+      private def look : Nil
+        @length = @priority = nil
+        headers.@hash.each_key do |key|
+          case key.name.bytesize
+          when 14 then @length = headers["Content-Length"] if key == LENGTH
+          when  8 then @priority = headers["Priority"] if key == PRIORITY
+          end
+        end
       end
 
       private def head : Message::ResponseFields
@@ -137,14 +165,22 @@ module HTTP2
 
       # Says how long the body is, if the handler did not. Whether *size* is right.
       protected def say_length(size : Int32) : Bool
-        return headers["Content-Length"] == size.to_s if headers.has_key?("Content-Length")
-        headers["Content-Length"] = LENGTHS[size]? || size.to_s
+        look
+        if length = @length
+          return length == size.to_s
+        end
+        headers.@hash[LENGTH] = @length = LENGTHS[size]? || size.to_s
         true
+      end
+
+      # Whether it said that there is no body.
+      protected def empty? : Bool
+        @length == "0"
       end
 
       # After it, the body has *size* bytes.
       protected def send_data(slice : Bytes, size : Int64) : Nil
-        return if slice.size >= SMALLEST_LOAN && lend(slice, last: headers["Content-Length"]? == size.to_s)
+        return if slice.size >= SMALLEST_LOAN && lend(slice, last: @length == size.to_s)
         until slice.empty?
           count = @connection.write(@stream, slice)
           slice += count
@@ -186,7 +222,7 @@ module HTTP2
       protected def send_end(size : Int64) : Nil
         # it went with the last of the body
         return if @stream.ending?
-        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+        if body? && (expected = @length) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
           raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
@@ -242,7 +278,7 @@ module HTTP2
             return if right && @response.send_whole?(Slice.new(out_buffer, @out_count))
             flush
             @response.send_end(@size)
-          elsif !@response.body? || @response.headers["Content-Length"] == "0"
+          elsif !@response.body? || @response.empty?
             @response.send_headers(end_stream: true)
           else
             # the handler gave the length of a body it did not write
