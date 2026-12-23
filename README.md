@@ -145,12 +145,12 @@ urgent one does not wait behind megabytes that are out of reach.
 Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
 is given up after a second of quiet. It never moves to another connection.
 
-What is left of an idle connection is its state, about 4 KB, and one fiber that waits, with a page of stack (4 KB) in use.
+What is left of an idle connection is its state, about 5 KB, and one fiber that waits, with a page of stack (4 KB) in use.
 It waits without a buffer: the first bytes that come are read onto the stack, and only then there is memory for more. The
 32 KB that the standard library reads a socket into are only there for HTTP/1. OpenSSL keeps about 15 KB more, though it
-gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets), and the garbage collector does not return memory to
-the system: the server takes about 20 KB for each idle connection in cleartext, 45 KB over TLS. No timer runs for it
-either: `idle_timeout` is a limit on its wait.
+gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets). The garbage collector keeps free memory between what
+is in use, so that the server takes 20 to 30 KB for each idle connection in cleartext and 40 to 60 KB over TLS. No timer
+runs for it: `idle_timeout` is a limit on its wait.
 
 `benchmark/run [REVISION]` counts instructions and allocations, takes the time and measures idle connections, next to those
 of another revision.
