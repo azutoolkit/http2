@@ -165,18 +165,20 @@ private class Fuzzer
   end
 
   private def handler_step : Nil
+    # mostly those that are open: soon most are not
+    @streams.reject! { |stream| !@peer.connection.open?(stream) && !@loans.has_key?(stream) } if @random.rand(5) == 0
     return unless stream = @streams.empty? ? nil : @streams.sample(@random)
     # its handler waits, or gives up
     return (@peer.connection.cancel(stream, HTTP2::ErrorCode::CANCEL) if @random.rand(10) == 0) if @loans.has_key?(stream)
-    case @random.rand(7)
+    case @random.rand(8)
     when 0, 1 then @peer.connection.read(stream, Bytes.new(@random.rand(1..5000)))
     when 2
       return unless @answering.add?(stream.id)
       @peer.respond(stream, @random.rand(4) == 0)
     when 3, 4 then @peer.connection.write(stream, Bytes.new(@random.rand(0..30_000))) if @answering.includes?(stream.id)
-    when 5
-      return unless @answering.includes?(stream.id)
-      bytes = Bytes.new(@random.rand(1..60_000))
+    when 5, 6
+      @peer.respond(stream) if @answering.add?(stream.id)
+      bytes = Bytes.new(@random.rand(1..(@random.rand(3) == 0 ? 60_000 : 8000)))
       @loans[stream] = bytes if @peer.connection.lend(stream, bytes)
     else
       if @answering.includes?(stream.id)
