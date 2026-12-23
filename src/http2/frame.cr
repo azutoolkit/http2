@@ -46,12 +46,11 @@ module HTTP2
       end
 
       def write(io : IO) : Nil
-        io.write_byte((length >> 16).to_u8!)
-        io.write_byte((length >> 8).to_u8!)
-        io.write_byte(length.to_u8!)
-        io.write_byte(type)
-        io.write_byte(flags)
-        io.write_bytes(stream_id, IO::ByteFormat::BigEndian)
+        bytes = uninitialized UInt8[HEADER_SIZE]
+        IO::ByteFormat::BigEndian.encode(length << 8 | type, bytes.to_slice[0, 4])
+        bytes[4] = flags
+        IO::ByteFormat::BigEndian.encode(stream_id, bytes.to_slice[5, 4])
+        io.write(bytes.to_slice)
       end
     end
 
