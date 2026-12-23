@@ -1,5 +1,6 @@
 require "./frame"
 require "./heads"
+require "./lock"
 require "./hpack"
 require "./message"
 require "./output"
@@ -119,7 +120,7 @@ module HTTP2
     @come_back : (->)?
 
     def initialize(@config : Server::Config = Server::Config.new)
-      @mutex = Mutex.new
+      @mutex = HTTP2.lock
       @decoder = HPACK::Decoder.new
       # What responses had their data in, kept while the connection is in use.
       @spare = ByteQueue::Spare.new(SPARE_MEMORY)
@@ -172,7 +173,11 @@ module HTTP2
 
     # Whether one side is leaving and the last request was served.
     def finished? : Bool
-      @mutex.synchronize { @closed || ((@peer_leaving || !@final_stream.nil?) && @streams.empty?) }
+      @mutex.synchronize { over? }
+    end
+
+    private def over? : Bool
+      @closed || ((@peer_leaving || !@final_stream.nil?) && @streams.empty?)
     end
 
     # ------------------------------------------------------ from the client
@@ -198,9 +203,15 @@ module HTTP2
     end
 
     # Waits while too much is waiting for the client: one that sends requests and
-    # reads no responses must not fill the memory.
-    def wait_for_room : Nil
-      until @mutex.synchronize { @closed || @control.size < MAX_CONTROL_SIZE }
+    # reads no responses must not fill the memory. False when it is `finished?`.
+    def wait_for_room : Bool
+      # without the lock: what changes meanwhile might as well change after this
+      return true unless @closed || @peer_leaving || @final_stream || @control.size >= MAX_CONTROL_SIZE
+      loop do
+        @mutex.synchronize do
+          return false if over?
+          return true if @control.size < MAX_CONTROL_SIZE
+        end
         @room.wait
       end
     end
@@ -818,7 +829,8 @@ module HTTP2
     end
 
     def open?(stream : Stream) : Bool
-      @mutex.synchronize { !stream.state.closed? }
+      # without the lock: it may be closed right after this as well
+      !stream.state.closed?
     end
 
     # Reads from the body of a request. Returns 0 at its end, and nil when the
