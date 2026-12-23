@@ -49,7 +49,9 @@ module HTTP2
         @started = Time.instant
       end
 
-      # Returns when the connection has ended. The socket is still open.
+      # Returns when the connection has ended. The socket is still open. Not
+      # inlined: see `Memory.clear_stack`.
+      @[NoInline]
       def run : Nil
         @counters.connection
         @transport.take_over
@@ -214,6 +216,7 @@ module HTTP2
         @input.rest
         @transport.rest_reading
         @connection.rest
+        Memory.clear_stack
         Memory.trim_stack
       end
 

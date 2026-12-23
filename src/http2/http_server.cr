@@ -38,8 +38,11 @@ class HTTP::Server
   end
 
   protected def dispatch(io)
-    return previous_def unless lanes = @lanes
-    HTTP2::Server::Lane.run(lanes) { handle_client(io) }
+    if lanes = @lanes
+      HTTP2::Server::Lane.run(lanes) { begin_client(io) }
+    else
+      spawn { begin_client(io) }
+    end
   end
 
   # Takes no more connections. HTTP/2 clients are told, and served for
@@ -52,6 +55,13 @@ class HTTP::Server
     end
   end
 
+  private def begin_client(io : IO) : Nil
+    HTTP2::Server::Memory.clear_stack
+    handle_client(io)
+  end
+
+  # Not inlined: its frame has to be on the stack that was cleared.
+  @[NoInline]
   private def handle_client(io : IO)
     io.sync = false if io.is_a?(IO::Buffered)
     if io.is_a?(OpenSSL::SSL::Socket::Server)

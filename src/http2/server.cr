@@ -42,6 +42,8 @@ module HTTP2
       end
       spawn session.shutdown(@config.drain_timeout) if leaving
       begin
+        # what was called until here has left something there again
+        Memory.clear_stack
         session.run
       ensure
         @mutex.synchronize { @sessions.delete(session) }
