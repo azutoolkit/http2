@@ -5,6 +5,7 @@ require "./priority"
 require "./rate_limit"
 require "./server/config"
 require "./settings"
+require "./ready_streams"
 require "./stream"
 
 module HTTP2
@@ -60,11 +61,8 @@ module HTTP2
 
     @streams = {} of UInt32 => Stream
     @idle_since : Time::Instant = Time.instant
-    # Streams with something to send that their own window allows. Two queues for
-    # each urgency: those that share, then those sent whole.
-    @ready = Array(Deque(Stream)).new(Priority::LEVELS * 2) { Deque(Stream).new }
-    # Which of the two comes next, as they take turns.
-    @whole_next = true
+    # Streams with something to send that their own window allows.
+    @ready = ReadyStreams.new
     # Priorities that came before the requests they are about.
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
@@ -378,7 +376,7 @@ module HTTP2
 
       if header.stream_id == 0
         raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "connection window too large") unless @send_window.grow(increment)
-        wake if @ready.any? { |queue| !queue.empty? }
+        wake unless @ready.empty?
       elsif stream = @streams[header.stream_id]?
         raise StreamError.new(stream.id, ErrorCode::FLOW_CONTROL_ERROR, "stream window too large") unless stream.send_window.grow(increment)
         enqueue(stream)
@@ -461,9 +459,9 @@ module HTTP2
       if stream = @streams[id]?
         return if forwarded?(stream.request)
         queued = stream.queued?
-        ready(stream.priority).delete(stream) if queued
+        @ready.delete(stream) if queued
         stream.priority = priority
-        ready(priority).push(stream) if queued
+        @ready.push(stream) if queued
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
@@ -532,21 +530,7 @@ module HTTP2
 
     # Writes one DATA frame. False when none can be sent.
     private def take_data(io : IO::Memory) : Bool
-      Priority::LEVELS.times do |urgency|
-        return true if take_data(io, urgency, @whole_next) || take_data(io, urgency, !@whole_next)
-      end
-      false
-    end
-
-    private def take_data(io : IO::Memory, urgency : Int32, whole : Bool) : Bool
-      queue = @ready.unsafe_fetch(urgency * 2 + (whole ? 1 : 0))
-      return false if queue.empty? || !take_data(io, queue)
-      @whole_next = !whole
-      true
-    end
-
-    private def ready(priority : Priority) : Deque(Stream)
-      @ready[priority.urgency * 2 + (priority.whole? ? 1 : 0)]
+      @ready.take { |queue| take_data(io, queue) }
     end
 
     private def take_data(io : IO::Memory, queue : Deque(Stream)) : Bool
@@ -591,8 +575,7 @@ module HTTP2
         return unless stream.send_window.available > 0
       end
       stream.queued = true
-      queue = ready(stream.priority)
-      first ? queue.unshift(stream) : queue.push(stream)
+      @ready.push(stream, first)
       wake
     end
 
@@ -820,7 +803,7 @@ module HTTP2
     private def remove(stream : Stream, failure : String?) : Nil
       @streams.delete(stream.id)
       @idle_since = Time.instant if @streams.empty?
-      ready(stream.priority).delete(stream) if stream.queued?
+      @ready.delete(stream) if stream.queued?
       stream.queued = false
       stream.state = Stream::State::Closed
       stream.failure = failure
