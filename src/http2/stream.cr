@@ -3,6 +3,7 @@ require "./error"
 require "./flow"
 require "./message"
 require "./priority"
+require "./signal"
 
 module HTTP2
   # One request and its response, as the connection sees them. The
@@ -46,21 +47,25 @@ module HTTP2
     getter id : UInt32
     property state : State = State::Open
     property! request : Message::Request
-    # Whether the header section left the stream open for a body. The state
-    # can't tell: the body may have come, whole, before the handler asks.
-    property? body = false
-
     # When its response is sent, among others.
     property priority = Priority.new
+    # What the response says about it (RFC 9218, section 8): it counts for more
+    # than what the client says, before or after.
+    property own_priority : String?
+
+    # Whether a proxy sent it, maybe for one of several clients. The headers of
+    # `request` are the handler's, who may change them.
+    property? forwarded = false
 
     # What came and was not read, and what the client may still send.
-    getter received = ByteQueue.new
-    getter receive_window : Flow::ReceiveWindow
+    # Without a body, that is nothing and no window.
+    getter received : ByteQueue = ByteQueue::NONE
+    getter! receive_window : Flow::ReceiveWindow
     # The size of the body so far, to compare with content-length.
     property received_size = 0_u64
 
     # What the response has and the client did not get.
-    getter outgoing = ByteQueue.new
+    getter outgoing : ByteQueue
     getter send_window : Flow::SendWindow
     # Whether the handler found nothing to read since its window last grew.
     property? waited = false
@@ -79,42 +84,46 @@ module HTTP2
     # Why the stream can't be read or written any more.
     property failure : String?
 
-    @readable = Channel(Nil).new(1)
-    @writable = Channel(Nil).new(1)
+    # Few streams ever wait: these are made for the first who does.
+    @readable : Signal?
+    @writable : Signal?
 
-    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow, @send_window : Flow::SendWindow)
+    def initialize(@id : UInt32, @receive_window : Flow::ReceiveWindow?, @send_window : Flow::SendWindow, @outgoing = ByteQueue.new)
+      return unless @receive_window
+      @received = ByteQueue.new
+    end
+
+    # Whether the header section left the stream open for a body. The state
+    # can't tell: the body may have come, whole, before the handler asks.
+    def body? : Bool
+      !@receive_window.nil?
+    end
+
+    # To be called before `wait_readable`, under the lock that was held to find
+    # nothing to read: `notify_readable` needs it too, so that no change is missed.
+    def expect_readable : Nil
+      @readable ||= Signal.new
+    end
+
+    # The same for `wait_writable`.
+    def expect_writable : Nil
+      @writable ||= Signal.new
     end
 
     def notify_readable : Nil
-      signal(@readable)
+      @readable.try(&.give)
     end
 
     def notify_writable : Nil
-      signal(@writable)
+      @writable.try(&.give)
     end
 
     def wait_readable(timeout : Time::Span) : Nil
-      wait(@readable, timeout, "read")
+      (@readable || raise "BUG: `expect_readable` comes first").wait(timeout, "read timed out")
     end
 
     def wait_writable(timeout : Time::Span) : Nil
-      wait(@writable, timeout, "write")
-    end
-
-    private def signal(channel : Channel(Nil)) : Nil
-      select
-      when channel.send(nil)
-      else
-        # one is waiting to be seen already
-      end
-    end
-
-    private def wait(channel : Channel(Nil), timeout : Time::Span, operation : String) : Nil
-      select
-      when channel.receive
-      when timeout(timeout)
-        raise IO::TimeoutError.new("#{operation} timed out")
-      end
+      (@writable || raise "BUG: `expect_writable` comes first").wait(timeout, "write timed out")
     end
   end
 end

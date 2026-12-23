@@ -64,9 +64,7 @@ module HTTP2::HPACK
     {"www-authenticate", ""},
   ]
 
-  # The index of each field, and the lowest index of each name.
-  # :nodoc:
-  STATIC_FIELDS = STATIC_TABLE.each_with_index(1).to_h
+  # The lowest index of each name.
   # :nodoc:
   STATIC_NAMES = STATIC_TABLE.each_with_index(1).each_with_object({} of String => Int32) do |(field, index), names|
     names[field[0]] ||= index

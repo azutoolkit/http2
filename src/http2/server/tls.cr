@@ -1,4 +1,6 @@
 require "openssl"
+require "../signal"
+require "./memory"
 
 lib LibCrypto
   {% unless LibCrypto.has_method?(:err_clear_error) %}
@@ -30,6 +32,26 @@ module HTTP2
       private RETRY_MASK = 0x0f
       # Both sides said that they send no more.
       private SHUT = 3
+
+      # The client can only use a record once all of it is there. TCP begins
+      # slowly, with some 14 KB until the client has answered, so that a large
+      # record takes a round trip more than its first bytes. Until this much was
+      # sent, a record fits in one packet; then its size is that of a frame,
+      # which costs less.
+      EARLY_SIZE   = 65_536
+      SMALL_RECORD =   1300
+      LARGE_RECORD = 16_384
+
+      # The memory for what comes from the network: at first, and for a client
+      # that sends much.
+      SMALLEST_BUFFER =   2048
+      LARGEST_BUFFER  = 32_768
+
+      # How large a record gets (`SSL_set_max_send_fragment`), and from what size
+      # on data is split (`SSL_set_split_send_fragment`): lowered with the first,
+      # but not raised with it.
+      private SET_MAX_SEND_FRAGMENT   =  52
+      private SET_SPLIT_SEND_FRAGMENT = 125
 
       # OpenSSL's way to the bytes in memory.
       private METHOD = begin
@@ -77,8 +99,9 @@ module HTTP2
       @io : IO
       @ssl : LibSSL::SSL
       @bio : LibCrypto::Bio*
-      # What came from the network and OpenSSL did not take yet, in the buffer of
-      # the socket: nothing more is read from it while there is any.
+      # What came from the network is read into this: nothing more is, while
+      # OpenSSL did not take all of it.
+      @buffer = Bytes.empty
       @incoming = Bytes.empty
       @ended = false
       # What OpenSSL made for the network, and memory to swap it with while it
@@ -88,7 +111,10 @@ module HTTP2
       # Whether a write waits for something the client has to send, and the
       # signal that it may try again.
       @starved = false
-      @fed = Channel(Nil).new(1)
+      # What is left to send in small records.
+      @early = EARLY_SIZE
+      @record_size = LARGE_RECORD
+      @fed = Signal.new
       @finished = false
 
       # Nil for a socket that can't be taken over, as the kernel does its
@@ -144,9 +170,16 @@ module HTTP2
         end
       end
 
-      # Gives up the memory it keeps to use again. For the fiber that writes.
-      def rest : Nil
+      # Gives up the memory it keeps to use again. For the fiber that reads.
+      def rest_reading : Nil
+        @mutex.synchronize { @buffer = @incoming = Bytes.empty if @incoming.empty? }
+      end
+
+      # The same for the fiber that writes.
+      def rest_writing : Nil
         @mutex.synchronize do
+          # TCP begins slowly again after a pause
+          @early = EARLY_SIZE
           @outgoing = IO::Memory.new if @outgoing.size == 0
           @spare = IO::Memory.new
         end
@@ -187,22 +220,30 @@ module HTTP2
       # Nil when OpenSSL has to read something first.
       private def encrypt(slice : Bytes) : Int32?
         raise IO::Error.new("Closed stream") if @finished
+        slice = slice[0, Math.min(slice.size, @early)] if @early > 0
+        self.record_size = @early > 0 ? SMALL_RECORD : LARGE_RECORD
         LibCrypto.err_clear_error
         count = LibSSL.ssl_write(@ssl, slice.to_unsafe, slice.size)
-        return count if count > 0
+        if count > 0
+          @early -= count if @early > 0
+          return count
+        end
         raise OpenSSL::SSL::Error.new(@ssl, count, "SSL_write") if @ended || !LibSSL.ssl_get_error(@ssl, count).want_read?
         @starved = true
         nil
       end
 
+      private def record_size=(size : Int32) : Nil
+        return if size == @record_size
+        @record_size = size
+        LibSSL.ssl_ctrl(@ssl, SET_MAX_SEND_FRAGMENT, size, nil)
+        LibSSL.ssl_ctrl(@ssl, SET_SPLIT_SEND_FRAGMENT, size, nil)
+      end
+
       private def feed_writer : Nil
         return unless @starved
         @starved = false
-        select
-        when @fed.send(nil)
-        else
-          # signalled already
-        end
+        @fed.give
       end
 
       # OpenSSL reads. Returns -1 when there is nothing yet.
@@ -224,21 +265,22 @@ module HTTP2
       # Waits for more from the network. Only the fiber that reads comes here.
       private def receive : Nil
         return unless @mutex.synchronize { @incoming.empty? }
-        bytes = @io.peek || Bytes.new(4096).try { |buffer| buffer[0, @io.read(buffer)] }
-        # the bytes stay where they are until the next time
-        @io.skip(bytes.size) if @io.is_a?(IO::Buffered)
+        if @buffer.empty?
+          @buffer, count = Memory.after_read(SMALLEST_BUFFER) { |first| @io.read(first) }
+        else
+          count = @io.read(@buffer)
+        end
+        incoming = @buffer[0, count]
+        # there may be more than it can hold
+        @buffer = Memory.bytes(@buffer.size * 2) if count == @buffer.size && 0 < count < LARGEST_BUFFER
         @mutex.synchronize do
-          @incoming = bytes
-          @ended = bytes.empty?
+          @incoming = incoming
+          @ended = count == 0
         end
       end
 
       private def wait_for_client : Nil
-        select
-        when @fed.receive
-        when timeout(@socket.write_timeout || 30.seconds)
-          raise IO::TimeoutError.new("Write timed out")
-        end
+        @fed.wait(@socket.write_timeout || 30.seconds, "Write timed out")
       end
     end
   end

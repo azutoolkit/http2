@@ -5,6 +5,7 @@ require "./priority"
 require "./rate_limit"
 require "./server/config"
 require "./settings"
+require "./ready_streams"
 require "./stream"
 
 module HTTP2
@@ -21,6 +22,12 @@ module HTTP2
     # that of a few streams, or, when there are more, a frame's for each.
     KEPT_MEMORY = 1_048_576
     FEW_STREAMS =         2
+
+    # Within this round trip, a window of 1 MiB lets more than a gigabit through
+    # in a second: a larger one would only take memory.
+    NEARBY = 5.milliseconds
+    # The memory of responses that is kept for the next ones.
+    SPARE_MEMORY = 262_144
     # The largest identifier of a stream.
     MAX_STREAM_ID = 0x7fff_ffff_u32
     # WINDOW_UPDATE frames that are useful for each DATA frame sent.
@@ -31,9 +38,9 @@ module HTTP2
     MAX_CONTROL_SIZE = 262_144
 
     # Signalled when there is something to `take`.
-    getter output = Channel(Nil).new(1)
+    getter output = Signal.new
     # Signalled when the control frames were taken.
-    @room = Channel(Nil).new(1)
+    @room = Signal.new
 
     # The header block being received.
     private class Block
@@ -50,19 +57,20 @@ module HTTP2
     # A request with one of these came through a proxy, whose connection may
     # carry several clients: none may have its responses sent before the others'
     # (RFC 9218, section 13.1).
-    FORWARDED = {"Via", "Forwarded", "X-Forwarded-For"}
+    FORWARDED = {"via", "forwarded", "x-forwarded-for"}
 
     @streams = {} of UInt32 => Stream
+    # The fields of the header block being dealt with.
+    @fields = Message::Fields.new
     @idle_since : Time::Instant = Time.instant
-    # Streams with something to send that their own window allows. Two queues for
-    # each urgency: those that share, then those sent whole.
-    @ready = Array(Deque(Stream)).new(Priority::LEVELS * 2) { Deque(Stream).new }
-    # Which of the two comes next, as they take turns.
-    @whole_next = true
+    # Streams with something to send that their own window allows.
+    @ready = ReadyStreams.new
     # Priorities that came before the requests they are about.
     @early_priorities = {} of UInt32 => Priority
     # Bytes of responses sent.
     @data_sent = 0_u64
+    # The memory of what waits to be sent, of all streams.
+    @outgoing_memory = 0
     # Frames to send before any DATA, in order.
     @control = IO::Memory.new
     # Answers in `@control`.
@@ -86,16 +94,28 @@ module HTTP2
     @max_block_size : Int64
     @max_block_frames : Int64
 
+    # How long the client took to answer the settings: a round trip.
+    @round_trip = Time::Span.zero
+    @started_at = Time.instant
+    # When the client last got more of the connection's window.
+    @topped_up_at = Time.instant
+
     @pings = 0_u64
     @pings_answered = 0_u64
     # The last stream served, once the client was told there won't be more.
     @final_stream : UInt32?
     @preparing_to_leave = false
     @closed = false
+    # Set while nobody waits for `output`.
+    @come_back : (->)?
 
     def initialize(@config : Server::Config = Server::Config.new)
       @mutex = Mutex.new
       @decoder = HPACK::Decoder.new
+      # What responses had their data in, kept while the connection is in use.
+      @spare = ByteQueue::Spare.new(SPARE_MEMORY)
+      # The header block that is being written, in memory used again.
+      @block_to_send = IO::Memory.new
       @encoder = HPACK::Encoder.new
       @receive_window = Flow::ReceiveWindow.new(Math.max(@config.connection_window_size, Flow::DEFAULT_WINDOW))
       # the client doesn't know this server's settings until it says so
@@ -172,7 +192,7 @@ module HTTP2
     # reads no responses must not fill the memory.
     def wait_for_room : Nil
       until @mutex.synchronize { @closed || @control.size < MAX_CONTROL_SIZE }
-        @room.receive
+        @room.wait
       end
     end
 
@@ -240,7 +260,7 @@ module HTTP2
     private def receive_block(id : UInt32, bytes : Bytes, end_stream : Bool, dependency : UInt32?) : Stream?
       # decoded whatever becomes of it, or the next block could not be
       block = begin
-        @decoder.decode(bytes, @config.max_header_list_size)
+        @decoder.decode(bytes, @config.max_header_list_size, @fields)
       rescue ex : HPACK::Error
         raise ConnectionError.new(ErrorCode::COMPRESSION_ERROR, ex.message || "invalid header block")
       end
@@ -254,6 +274,8 @@ module HTTP2
         on_closed_stream(id)
         nil
       end
+    ensure
+      @fields.clear
     end
 
     private def open(id : UInt32, block : HPACK::Decoder::Block, end_stream : Bool, dependency : UInt32?) : Stream?
@@ -270,15 +292,15 @@ module HTTP2
         raise StreamError.new(id, ErrorCode::PROTOCOL_ERROR, "content-length without a body")
       end
 
-      stream = Stream.new(id, Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size))
+      stream = Stream.new(id, end_stream ? nil : Flow::ReceiveWindow.new(@stream_window), Flow::SendWindow.new(@peer.initial_window_size), ByteQueue.new(@spare))
       stream.request = request
+      stream.forwarded = block.fields.any? { |name, _| FORWARDED.includes?(name) }
       # a frame is newer than the header, if it came
       early = @early_priorities.delete(id)
       @early_priorities.reject! { |other, _| other < id } unless @early_priorities.empty?
       if (value = request.headers["Priority"]?) || early
-        stream.priority = early || Priority.parse(value) unless forwarded?(request)
+        stream.priority = early || Priority.parse(value) unless stream.forwarded?
       end
-      stream.body = !end_stream
       stream.state = stream.state.remote_ended if end_stream
       @streams[id] = stream
       @last_served = id
@@ -361,7 +383,7 @@ module HTTP2
 
       if header.stream_id == 0
         raise ConnectionError.new(ErrorCode::FLOW_CONTROL_ERROR, "connection window too large") unless @send_window.grow(increment)
-        wake if @ready.any? { |queue| !queue.empty? }
+        wake unless @ready.empty?
       elsif stream = @streams[header.stream_id]?
         raise StreamError.new(stream.id, ErrorCode::FLOW_CONTROL_ERROR, "stream window too large") unless stream.send_window.grow(increment)
         enqueue(stream)
@@ -396,8 +418,9 @@ module HTTP2
     private def settings_acknowledged : Nil
       return spend_control if @settings_acknowledged
       @settings_acknowledged = true
+      @round_trip = Time.instant - @started_at
       @stream_window = @config.stream_window_size
-      @streams.each_value(&.receive_window.resize(@stream_window))
+      @streams.each_value(&.receive_window?.try(&.resize(@stream_window)))
     end
 
     private def receive_reset(header : Frame::Header, payload : Bytes) : Nil
@@ -432,6 +455,16 @@ module HTTP2
       raise StreamError.new(header.stream_id, ErrorCode::PROTOCOL_ERROR, "stream depends on itself") if frame.dependency == header.stream_id
     end
 
+    private def prioritize(stream : Stream, priority : Priority) : Nil
+      if own = stream.own_priority
+        priority = priority.with(own)
+      end
+      queued = stream.queued?
+      @ready.delete(stream) if queued
+      stream.priority = priority
+      @ready.push(stream) if queued
+    end
+
     # A client changes its mind about a response (RFC 9218, section 7.1).
     private def receive_priority_update(header : Frame::Header, payload : Bytes) : Nil
       raise ConnectionError.new(ErrorCode::ENHANCE_YOUR_CALM, "too many PRIORITY_UPDATE frames") unless @priority_frames.spend?
@@ -441,18 +474,11 @@ module HTTP2
 
       priority = Priority.parse(frame.value)
       if stream = @streams[id]?
-        return if forwarded?(stream.request)
-        queued = stream.queued?
-        ready(stream.priority).delete(stream) if queued
-        stream.priority = priority
-        ready(priority).push(stream) if queued
+        return if stream.forwarded?
+        prioritize(stream, priority)
       elsif id > @last_seen && (@early_priorities.has_key?(id) || @early_priorities.size < @config.max_concurrent_streams)
         @early_priorities[id] = priority
       end
-    end
-
-    private def forwarded?(request : Message::Request) : Bool
-      FORWARDED.any? { |name| request.headers.has_key?(name) }
     end
 
     # A frame for a stream that is not open. Those a client may send before it
@@ -509,26 +535,12 @@ module HTTP2
       io.write(@control.to_slice)
       @control.clear
       @replies = 0
-      signal(@room)
+      @room.give
     end
 
     # Writes one DATA frame. False when none can be sent.
     private def take_data(io : IO::Memory) : Bool
-      Priority::LEVELS.times do |urgency|
-        return true if take_data(io, urgency, @whole_next) || take_data(io, urgency, !@whole_next)
-      end
-      false
-    end
-
-    private def take_data(io : IO::Memory, urgency : Int32, whole : Bool) : Bool
-      queue = @ready.unsafe_fetch(urgency * 2 + (whole ? 1 : 0))
-      return false if queue.empty? || !take_data(io, queue)
-      @whole_next = !whole
-      true
-    end
-
-    private def ready(priority : Priority) : Deque(Stream)
-      @ready[priority.urgency * 2 + (priority.whole? ? 1 : 0)]
+      @ready.take { |queue| take_data(io, queue) }
     end
 
     private def take_data(io : IO::Memory, queue : Deque(Stream)) : Bool
@@ -573,32 +585,61 @@ module HTTP2
         return unless stream.send_window.available > 0
       end
       stream.queued = true
-      queue = ready(stream.priority)
-      first ? queue.unshift(stream) : queue.push(stream)
+      @ready.push(stream, first)
       wake
     end
 
     # ---------------------------------------------------- from the handlers
 
-    # Sends the head of a response, or an interim one.
-    def respond(stream : Stream, fields : Message::Fields, end_stream : Bool) : Nil
+    # Sends the head of a response, or an interim one. *priority* is the value of
+    # its `Priority` field.
+    def respond(stream : Stream, fields : Enumerable({String, String}), end_stream : Bool, priority : String? = nil) : Nil
       sending do
         check_open(stream)
-        Frame.write_headers(@control, stream.id, @encoder.encode(fields), end_stream, @peer.max_frame_size)
+        if priority
+          stream.own_priority = priority
+          prioritize(stream, stream.priority)
+        end
+        @block_to_send.clear
+        @encoder.encode(@block_to_send, fields)
+        Frame.write_headers(@control, stream.id, @block_to_send.to_slice, end_stream, @peer.max_frame_size)
         end_response(stream) if end_stream
       end
     end
 
-    # Takes as much of *slice* as there is room for. Returns how much.
+    # Takes as much of *slice* as there is room for. Returns how much: after 0,
+    # `Stream#wait_writable` waits for more.
     def write(stream : Stream, slice : Bytes) : Int32
       @mutex.synchronize do
         check_open(stream)
-        count = Math.min(slice.size, @config.send_buffer_size - stream.outgoing.size)
-        return 0 if count <= 0
-        stream.outgoing.write(slice[0, count])
+        count = Math.min(slice.size, room_for(stream, slice.size) - stream.outgoing.size)
+        if count <= 0
+          stream.expect_writable
+          return 0
+        end
+        account(stream) { stream.outgoing.write(slice[0, count]) }
         enqueue(stream)
         count
       end
+    end
+
+    # How much of a response may wait to be sent when there are *more* bytes of
+    # it. A frame always may: a stream never waits for another one to make room.
+    private def room_for(stream : Stream, more : Int32) : Int32
+      queue = stream.outgoing
+      room = Math.min(queue.size.to_i64 + more, @config.send_buffer_size).to_i
+      return room if room <= queue.capacity || room <= Frame::DEFAULT_MAX_SIZE
+
+      growth = ByteQueue.capacity_for(room) - queue.capacity
+      return room if @outgoing_memory + growth <= @config.connection_send_buffer_size
+      Math.min(room, Math.max(queue.capacity, Frame::DEFAULT_MAX_SIZE))
+    end
+
+    # Yields to what may change the memory of a stream's response.
+    private def account(stream : Stream, &) : Nil
+      before = stream.outgoing.capacity
+      yield
+      @outgoing_memory += stream.outgoing.capacity - before
     end
 
     # Ends the response after what was written.
@@ -624,12 +665,14 @@ module HTTP2
     end
 
     # Whether the client was sent the whole response. Raises when it won't be.
-    def answered?(stream : Stream) : Bool
+    # `Stream#wait_writable` waits for it after a call *or_wait*.
+    def answered?(stream : Stream, or_wait : Bool = false) : Bool
       @mutex.synchronize do
         next true if stream.answered?
         if failure = stream.failure
           raise IO::Error.new(failure)
         end
+        stream.expect_writable if or_wait
         false
       end
     end
@@ -639,7 +682,7 @@ module HTTP2
     end
 
     # Reads from the body of a request. Returns 0 at its end, and nil when the
-    # rest did not arrive yet.
+    # rest did not arrive yet: `Stream#wait_readable` waits for it.
     def read(stream : Stream, slice : Bytes) : Int32?
       @mutex.synchronize do
         if failure = stream.failure
@@ -654,6 +697,7 @@ module HTTP2
           0
         else
           stream.waited = true
+          stream.expect_readable
           nil
         end
       end
@@ -720,7 +764,7 @@ module HTTP2
         @closed = true
         Frame.write_goaway(@control, @final_stream || @last_served, code, reason) unless @final_stream && code.no_error?
         @streams.values.each { |stream| remove(stream, "the connection ended") }
-        signal(@room)
+        @room.give
       end
     end
 
@@ -728,16 +772,35 @@ module HTTP2
     # is woken, as it has some too.
     def rest : Nil
       @mutex.synchronize do
+        @block_to_send = IO::Memory.new
+        @fields = Message::Fields.new
         @streams.each_value do |stream|
           stream.received.trim
-          stream.outgoing.trim
+          account(stream) { stream.outgoing.trim }
         end
+        @spare.clear
+        wake
       end
-      wake
     end
 
+    # Lets the one who waits for `output` leave: *come_back* is called, once,
+    # when there is something again. False when there is already.
+    def leave_output(&come_back : ->) : Bool
+      @mutex.synchronize do
+        return false if @output.given?
+        @come_back = come_back
+      end
+      true
+    end
+
+    # Called with the lock held.
     private def wake : Nil
-      signal(@output)
+      if come_back = @come_back
+        @come_back = nil
+        come_back.call
+      else
+        @output.give
+      end
     end
 
     private def sending(&)
@@ -747,14 +810,6 @@ module HTTP2
         ensure
           wake
         end
-      end
-    end
-
-    private def signal(channel : Channel(Nil)) : Nil
-      select
-      when channel.send(nil)
-      else
-        # signalled already
       end
     end
 
@@ -787,16 +842,27 @@ module HTTP2
     private def remove(stream : Stream, failure : String?) : Nil
       @streams.delete(stream.id)
       @idle_since = Time.instant if @streams.empty?
-      ready(stream.priority).delete(stream) if stream.queued?
+      @ready.delete(stream) if stream.queued?
       stream.queued = false
       stream.state = Stream::State::Closed
       stream.failure = failure
       unread = stream.received.size
       stream.received.clear
-      stream.outgoing.clear
+      account(stream) { stream.outgoing.clear }
       reclaim(unread)
       stream.notify_readable
       stream.notify_writable
+    end
+
+    # How large the connection's window may become. A client is told of more once
+    # a quarter of a window is used, and hears of it a round trip later. When the
+    # rest does not last that long it has to wait, and distance, not the line or
+    # the handler, holds its upload back. *stream* may use three quarters of the
+    # window, and three of those can be on their way: a quarter of the whole has
+    # to last for 4/9 of a round trip, and a little more to be sure.
+    private def widest_for_all(stream : Stream?) : Int32
+      return 0 unless stream && stream.waited? && @round_trip > NEARBY
+      Time.instant - @topped_up_at < @round_trip * 0.6 ? @config.max_connection_window_size : 0
     end
 
     # How large the window of a stream may become. A handler that had to wait for
@@ -805,19 +871,20 @@ module HTTP2
     private def widest(stream : Stream) : Int32
       # until it has the settings, the client counts from another window
       return 0 unless @settings_acknowledged && stream.waited?
-      @config.connection_window_size // 4 * 3
+      @receive_window.size // 4 * 3
     end
 
     # Gives the client back what was received and dealt with.
     private def reclaim(size : Int32, stream : Stream? = nil) : Nil
       return if size == 0
-      if (increment = @receive_window.reclaim(size)) > 0
+      if (increment = @receive_window.reclaim(size) { widest_for_all(stream) }) > 0
+        @topped_up_at = Time.instant
         Frame.write_window_update(@control, 0_u32, increment)
         wake
       end
       return unless stream && stream.state.receiving?
 
-      if (increment = stream.receive_window.reclaim(size, widest(stream))) > 0
+      if (increment = stream.receive_window.reclaim(size) { widest(stream) }) > 0
         stream.waited = false
         Frame.write_window_update(@control, stream.id, increment)
         wake

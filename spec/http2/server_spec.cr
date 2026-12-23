@@ -3,8 +3,10 @@ require "../spec_helper"
 require "../../src/http2/server"
 require "../support/certificate"
 require "../support/client"
+require "../support/peer"
 
 private alias Code = HTTP2::ErrorCode
+private alias Ending = HTTP2::Server::Ending
 private alias Type = HTTP2::Frame::Type
 private alias Flag = HTTP2::Frame::Flag
 
@@ -22,6 +24,69 @@ private def eventually(timeout = 2.seconds, &) : Nil
     fail "did not happen in #{timeout}" if Time.instant > deadline
     sleep 5.milliseconds
   end
+end
+
+# What the server allocates for each of *count* requests, sent *at_once*: they
+# are made and read without allocating anything.
+private def allocated(io : IO, client : Client, count : Int32, at_once : Int32) : Int64
+  requests = IO::Memory.new
+  ends = [0]
+  count.times do |i|
+    client.write_request(requests, "GET", "/")
+    ends << requests.pos if (i + 1) % at_once == 0
+  end
+  received = Bytes.new(65_536)
+  before = GC.stats.total_bytes
+  ends.each_cons_pair do |from, to|
+    io.write(requests.to_slice[from, to - from])
+    io.flush
+    left = at_once
+    while left > 0
+      frames = received[0, io.read(received)]
+      until frames.empty?
+        header = HTTP2::Frame::Header.parse(frames)
+        left -= 1 if header.type <= Type::HEADERS && header.flag?(Flag::END_STREAM)
+        frames += 9 + header.length
+      end
+    end
+  end
+  (GC.stats.total_bytes - before).to_i64 // count
+end
+
+# Lets *client* be quiet, twice, and looks at what *server* keeps for it.
+private def check_idle(client : Client, server : HTTP::Server) : Nil
+  client.get("/large").body.size.should eq(1_000_000)
+  session = server.http2_server.@sessions.first
+  io = session.@transport.@io
+  socket = io.is_a?(OpenSSL::SSL::Socket) ? io.@bio.to_reference.io : io
+  2.times do
+    session.@connection.@come_back.should be_nil
+    eventually { session.@connection.@come_back }
+    session.@input.@buffer.size.should eq(0)
+    session.@buffers.@free.should be_empty
+    session.@transport.@tls.try { |tls| tls.@buffer.size.should eq(0) }
+    socket.as(TCPSocket).@in_buffer.null?.should be_true
+    client.get("/version").text.should start_with("HTTP/2")
+  end
+end
+
+# Leaves its mark on about *depth* times 8 KB of the stack.
+@[NoInline]
+private def use_stack(depth : Int32) : Int32
+  room = uninitialized UInt8[8192]
+  room.to_slice.fill(0xAA_u8)
+  depth == 0 ? room[0].to_i : use_stack(depth - 1) + room[1]
+end
+
+private def memory_in_use : Int64
+  GC.collect
+  stats = GC.stats
+  stats.heap_size.to_i64 - stats.free_bytes.to_i64
+end
+
+# How much of the last 256 KB of this fiber's stack is not zero.
+private def used_stack : Int32
+  Bytes.new(Fiber.current.@stack.bottom.as(UInt8*) - 262_144, 262_144).count { |byte| byte != 0 }
 end
 
 describe HTTP2::Server do
@@ -67,6 +132,53 @@ describe HTTP2::Server do
         HTTP2::Frame.write(both, Type::DATA, Flag::END_STREAM, 3, "all at once".to_slice)
         client.io.write(both.to_slice)
         client.wait(3).text.should eq("all at once")
+      end
+    end
+
+    {% if flag?(:linux) %}
+      it "come soon when they are urgent, whatever was written before" do
+        handler = HTTP::Handler::HandlerProc.new do |context|
+          size = context.request.path == "/large" ? 8_000_000 : 10
+          context.response.write(Bytes.new(size))
+        end
+        with_server(handler: handler) do |address|
+          client = connect(address, [{4_u16, 10_000_000_u32}])
+          client.window_update(0, 10_000_000)
+          client.reading = false
+          large = client.request("GET", "/large", {"priority" => "i"})
+          # as much is on its way as the system takes
+          sleep 100.milliseconds
+          before = client.responses[large].body
+          client.wait(client.request("GET", "/", {"priority" => "u=0"})).ended?.should be_true
+          before.size.should be < 1_000_000
+        end
+      end
+    {% end %}
+
+    it "say in a header how urgent they are" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        context.response.headers["Priority"] = "u=1" if context.request.path == "/style"
+        context.response.write(Bytes.new(200_000))
+      end
+      with_server(handler: handler) do |address|
+        client = connect(address, [{4_u16, 1_000_000_u32}])
+        client.reading = false
+        image = client.responses[client.request("GET", "/image")]
+        until image.body.size == 65_535
+          client.read
+        end
+        style = client.responses[client.request("GET", "/style")]
+        # both wait for the connection's window once there are the headers
+        until style.fields.any?
+          client.read
+        end
+        style["priority"].should eq("u=1")
+        sleep 10.milliseconds
+        client.window_update(0, 50_000)
+        until style.body.size + image.body.size == 115_535
+          client.read
+        end
+        style.body.size.should eq(50_000)
       end
     end
 
@@ -299,9 +411,108 @@ describe HTTP2::Server do
     listener.try(&.close)
   end
 
+  describe "memory" do
+    it "is little for a small request, alone or with others" do
+      handler = HTTP::Handler::HandlerProc.new do |context|
+        context.response.content_type = "text/plain"
+        context.response.print "ok"
+      end
+      server = HTTP2::Server.new(handler)
+      ours, theirs = UNIXSocket.pair
+      done = Channel(Nil).new
+      spawn { server.serve(ours); done.send(nil) }
+      client = Client.new(theirs)
+      10.times { client.get("/") }
+      alone = allocated(theirs, client, 1000, at_once: 1)
+      together = allocated(theirs, client, 1000, at_once: 10)
+      Math.max(alone, together).should be < 1_850
+      theirs.close
+      done.receive
+    end
+  end
+
+  describe "an idle connection" do
+    it "has no buffer, and no fiber that writes" do
+      with_server { |address, server| check_idle(connect(address), server) }
+    end
+
+    it "has none over TLS either" do
+      with_tls_server { |address, server| check_idle(Client.new(tls(address, "h2")), server) }
+    end
+
+    it "is told when it ends, and gets what a handler writes late" do
+      late = HTTP::Handler::HandlerProc.new do |context|
+        2.times do
+          context.response.print("part")
+          context.response.flush
+          sleep HTTP2::Server::Session::QUIET_TIME + 200.milliseconds if context.request.path == "/slow"
+        end
+      end
+      with_server(config(&.idle_timeout = 1300.milliseconds), late) do |address|
+        client = connect(address)
+        client.get("/slow").text.should eq("partpart")
+        client.get("/").text.should eq("partpart")
+        goaway_of(client).should eq(Code::NO_ERROR)
+      end
+    end
+
+    it "costs little memory" do
+      with_server do |address, server|
+        request = IO::Memory.new
+        request << HTTP2::PREFACE
+        HTTP2::Frame.write_settings(request, [] of {UInt16, UInt32})
+        HTTP2::Frame.write_headers(request, 1_u32, HTTP2::HPACK::Encoder.new.encode([{":method", "GET"}, {":scheme", "http"}, {":path", "/version"}]), true, 16_384)
+        before = memory_in_use
+        clients = Array.new(200) do
+          TCPSocket.new(address.address, address.port).tap { |client| client.sync = true; client.write(request.to_slice) }
+        end
+        sessions = server.http2_server.@sessions
+        eventually(5.seconds) { sessions.size == 200 && sessions.all? { |session| session.@connection.@come_back } }
+        # the clients' sockets are in it
+        ((memory_in_use - before) // 200).should be < 16_000
+        clients.each(&.close)
+      end
+    end
+  end
+
+  describe "a fiber's stack" do
+    it "goes back to the system where it was used once" do
+      left = Channel(Int32).new
+      spawn do
+        use_stack(20)
+        HTTP2::Server::Memory.trim_stack
+        left.send(used_stack)
+      end
+      left.receive.should be < 16_384
+    end
+  end
+
+  describe "a response that was sent" do
+    it "is over at once, however busy the server is" do
+      peer = Peer.ready
+      config = HTTP2::Server::Config.new
+      response = HTTP2::Server::Response.new(peer.connection, peer.request!(1), nil, config, HTTP2::Server::Buffers.new)
+      response.print "ok"
+      response.close
+
+      # the event loop only gets its turn when no fiber can run
+      turns, busy = 0, true
+      spawn do
+        while busy && (turns += 1) < 100_000
+          Fiber.current.enqueue
+          Fiber.suspend
+        end
+      end
+      spawn { peer.output }
+      response.wait
+      busy = false
+      turns.should be < 100_000
+    end
+  end
+
   describe "a bug below the connection" do
     it "ends it with a reason when reading fails" do
-      with_faulty_connection do |client, socket, ended|
+      with_faulty_connection do |client, socket, ended, server|
         client.get("/").text.should eq("hello")
         Log.capture("http2.server") do |logs|
           socket.fail_to_read = true
@@ -310,11 +521,12 @@ describe HTTP2::Server do
           logs.check(:error, /while reading/)
         end
         ended.receive
+        server.stats.ended[Ending::InternalError].should eq(1)
       end
     end
 
     it "ends it, and the handlers, when writing fails" do
-      with_faulty_connection do |client, socket, ended|
+      with_faulty_connection do |client, socket, ended, server|
         client.get("/").text.should eq("hello")
         Log.capture("http2.server") do |logs|
           socket.fail_to_write = true
@@ -323,6 +535,7 @@ describe HTTP2::Server do
           client.request("GET", "/")
           ended.receive
           logs.check(:error, /while writing/)
+          server.stats.ended[Ending::InternalError].should eq(1)
         end
         client.drain
       end
@@ -535,6 +748,86 @@ describe HTTP2::Server do
     end
   end
 
+  describe "#stats" do
+    it "says how many connections and requests there were, and why connections ended" do
+      quick = config do |config|
+        config.handshake_timeout = config.read_timeout = 100.milliseconds
+        config.stall_timeout = 50.milliseconds
+        config.idle_timeout = 200.milliseconds
+      end
+      handler = HTTP::Handler::HandlerProc.new { |context| sleep 1.second if context.request.path == "/slow" }
+      with_server(quick, handler) do |address, server|
+        stats = -> { server.http2_server.stats }
+        ended = ->(ending : Ending, count : Int32) do
+          eventually { stats.call.ended[ending] == count }
+          eventually { stats.call.open == 0 }
+          stats.call.ended.values.sum.should eq(stats.call.connections)
+        end
+        stats.call.ended.values.sum.should eq(0)
+
+        client = connect(address)
+        2.times { client.get("/") }
+        stats.call.open.should eq(1)
+        client.io.close
+        ended.call(Ending::ClientLeft, 1)
+        stats.call.requests.should eq(2)
+
+        connect(address).tap(&.get("/")).drain
+        ended.call(Ending::Idle, 1)
+
+        # no settings, half a frame, no answer to a PING
+        connect(address, start: false).io.tap { |io| io << HTTP2::PREFACE }.gets_to_end
+        ended.call(Ending::Timeout, 1)
+        connect(address).io.tap { |io| io.write(Bytes[0, 0]) }.gets_to_end
+        ended.call(Ending::Timeout, 2)
+        silent = connect(address)
+        silent.request("GET", "/slow")
+        eventually { stats.call.ended[Ending::Timeout] == 3 }
+
+        connect(address).tap(&.send(Type::DATA, 0_u8, 1, Bytes.new(1))).drain
+        ended.call(Ending::ProtocolError, 1)
+        stats.call.ended[Ending::Flood].should eq(0)
+      end
+    end
+
+    it "counts those ended by a shutdown" do
+      with_server do |address, server|
+        connect(address).get("/")
+        server.http2_server.shutdown(50.milliseconds)
+        server.http2_server.stats.ended[Ending::Shutdown].should eq(1)
+      end
+    end
+
+    it "counts floods, and logs one of many" do
+      with_server(config { |config| config.control_burst = 10 }) do |address, server|
+        Log.capture("http2.server", :warn) do |logs|
+          3.times do
+            client = connect(address)
+            pings = IO::Memory.new
+            20.times { HTTP2::Frame.write(pings, Type::PING, 0_u8, 0_u32, Bytes.new(8)) }
+            client.io.write(pings.to_slice)
+            client.drain
+          end
+          eventually { server.http2_server.stats.ended[Ending::Flood] == 3 }
+          logs.check(:warn, /Disconnected 127\.0\.0\.1:\d+ for a flood: too many frames without use$/)
+          logs.empty
+        end
+      end
+    end
+
+    it "says how many floods were not logged" do
+      counters = HTTP2::Server::Counters.new
+      now = Time.instant
+      Log.capture("http2.server") do |logs|
+        5.times { |i| counters.flood(nil, "pings", now + i.seconds) }
+        counters.flood(nil, "pings", now + 10.seconds)
+        logs.check(:warn, "Disconnected an HTTP/2 client for a flood: pings")
+        logs.check(:warn, "Disconnected an HTTP/2 client for a flood: pings (and 4 more since the last time)")
+        logs.empty
+      end
+    end
+  end
+
   describe "#shutdown" do
     it "lets requests end, and takes no more" do
       entered = Channel(Nil).new
@@ -696,7 +989,7 @@ private def with_faulty_connection(config : HTTP2::Server::Config = HTTP2::Serve
       socket.close
       ended.send(nil)
     end
-    yield client, socket, ended
+    yield client, socket, ended, server
     client.io.close
   end
 end

@@ -101,7 +101,7 @@ class Soak
     end
     socket = secure ? secured(raw) : raw
     client = Client.new(socket)
-    case random.rand(12)
+    case random.rand(13)
     when 0..3
       name, good = "requests", true
       ids = Array.new(10) { client.request("GET", "/") } << client.request("GET", "/slow")
@@ -130,6 +130,11 @@ class Soak
       client.reading = false
       client.wait(client.request("GET", "/large"))
     when 10
+      name = "greedy"
+      client.reading = false
+      50.times { client.window_update(client.request("GET", "/large"), 1_000_000) }
+      20.times { client.window_update(0, 1000); client.read }
+    when 11
       name = "slow"
       id = client.request("POST", "/echo", end_stream: false)
       20.times { client.data(id, "a", end_stream: false); sleep 10.milliseconds }

@@ -5,12 +5,27 @@ module HTTP2
   class Server
     # The standard library's response, sent on a stream.
     class Response < HTTP::Server::Response
+      # The standard library's response wants an `IO` to write HTTP/1.1 to.
+      private class Nowhere < IO
+        def read(slice : Bytes) : NoReturn
+          raise IO::Error.new("not an HTTP/1.1 connection")
+        end
+
+        def write(slice : Bytes) : NoReturn
+          raise IO::Error.new("not an HTTP/1.1 connection")
+        end
+      end
+
+      private NOWHERE = Nowhere.new
+
       @stream_output : Output
+      # Made for the first wait: most responses never do.
+      @pace : Pace?
 
       # :nodoc:
-      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @pace : Pace, @buffers : Buffers)
+      def initialize(@connection : Connection, @stream : Stream, @body : Body?, @config : Config, @buffers : Buffers)
         @stream_output = uninitialized Output
-        super(IO::Memory.new(0), "HTTP/2.0")
+        super(NOWHERE, "HTTP/2.0")
         @output = @stream_output = Output.new(self)
       end
 
@@ -61,9 +76,21 @@ module HTTP2
       # Waits until the client was sent everything.
       # :nodoc:
       def wait : Nil
-        until @connection.answered?(@stream)
+        return if @connection.answered?(@stream)
+        # The fiber that writes takes its turn. For most responses that is
+        # enough, and costs less than to wait with a time limit.
+        let_others_run
+        until @connection.answered?(@stream, or_wait: true)
           wait_for_client
         end
+      end
+
+      # Behind all fibers that can run now. `Fiber.yield` waits for the event loop
+      # as well, which is not asked while there is something to run: under load,
+      # thousands of finished responses would pile up there.
+      private def let_others_run : Nil
+        Fiber.current.enqueue
+        Fiber.suspend
       end
 
       # Sends *headers* before the response, in one with status 103 (RFC 8297):
@@ -71,16 +98,19 @@ module HTTP2
       # It may be done several times, until the response begins.
       def early_hints(headers : HTTP::Headers) : Nil
         raise IO::Error.new("Headers already sent") if started? || closed?
-        @connection.respond(@stream, Message.response(HTTP::Status::EARLY_HINTS, headers), end_stream: false)
+        @connection.respond(@stream, Message::ResponseFields.new(HTTP::Status::EARLY_HINTS, headers), end_stream: false)
       end
 
       private def wait_for_client : Nil
-        @pace.moved(@connection.progress(@stream))
-        @pace.wait { |left| @stream.wait_writable(left) }
-      rescue ex : IO::TimeoutError
-        # it may have waited for its turn
-        @pace.moved(@connection.progress(@stream))
-        raise ex if @pace.over?
+        pace = @pace ||= @config.pace
+        pace.moved(@connection.progress(@stream))
+        begin
+          pace.wait { |left| @stream.wait_writable(left) }
+        rescue ex : IO::TimeoutError
+          # it may have waited for its turn
+          pace.moved(@connection.progress(@stream))
+          raise ex if pace.over?
+        end
       end
 
       # HEAD, 204 and 304 have none, whatever the handler writes.
@@ -98,7 +128,7 @@ module HTTP2
         cookies.add_response_headers(headers) if has_cookies?
         @body.try(&.answered)
         @wrote_headers = true
-        @connection.respond(@stream, Message.response(status, headers), end_stream)
+        @connection.respond(@stream, Message::ResponseFields.new(status, headers), end_stream, headers["Priority"]?)
       end
 
       protected def send_data(slice : Bytes) : Nil
@@ -109,8 +139,10 @@ module HTTP2
         end
       end
 
-      protected def send_end(size : Int64) : Nil
-        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+      # The *size* of the body has to be what a handler said, if it did. Nothing
+      # is to check when it is *known*: then this server said it.
+      protected def send_end(size : Int64, known : Bool = false) : Nil
+        if !known && body? && (expected = headers["Content-Length"]?) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
           raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
@@ -159,14 +191,16 @@ module HTTP2
         # The whole response is here: its length is known.
         private def close_unstarted : Nil
           status = @response.status
+          known = false
           unless status.no_content? || status.not_modified? || @response.headers.has_key?("Content-Length")
             @response.content_length = @out_count
+            known = true
           end
           @out_count = 0 unless @response.body?
 
           if @out_count > 0
             flush
-            @response.send_end(@size)
+            @response.send_end(@size, known)
           elsif !@response.body? || @response.headers["Content-Length"] == "0"
             @response.send_headers(end_stream: true)
           else

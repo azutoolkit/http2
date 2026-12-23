@@ -2,23 +2,72 @@ require "openssl"
 require "socket"
 require "./tls"
 
+{% if flag?(:linux) %}
+  lib LibC
+    HTTP2_TCP_NOTSENT_LOWAT = 25
+  end
+{% end %}
+
+{% if flag?(:linux) || flag?(:darwin) || flag?(:bsd) %}
+  lib LibC
+    HTTP2_MSG_PEEK     = 0x2
+    HTTP2_MSG_DONTWAIT = {{ flag?(:linux) ? 0x40 : 0x80 }}
+  end
+{% end %}
+
 module HTTP2
   class Server
     # The socket of a connection, or whatever else it is made of.
     # :nodoc:
     class Transport
+      # How much the system takes that it can't send yet. What it has is out of
+      # reach: a more urgent response waits until all of it was sent.
+      UNSENT_SIZE = 131_072
+
       @tls : Tls?
 
       def initialize(@io : IO)
         disable_delay
+        limit_unsent
+      end
+
+      # Waits for the first bytes of *socket*, and leaves them there: a socket's
+      # own `peek` would give it a buffer of 32 KB for as long as it is open.
+      def self.peek(socket : Socket, slice : Bytes) : Bytes?
+        {% if flag?(:linux) || flag?(:darwin) || flag?(:bsd) %}
+          loop do
+            count = LibC.recv(socket.fd, slice, slice.size, LibC::HTTP2_MSG_PEEK | LibC::HTTP2_MSG_DONTWAIT)
+            return slice[0, count] if count >= 0
+            raise IO::Error.from_errno("recv", target: socket) unless Errno.value.in?(Errno::EAGAIN, Errno::EWOULDBLOCK, Errno::EINTR)
+            Crystal::EventLoop.current.wait_readable(socket)
+          end
+        {% else %}
+          socket.peek
+        {% end %}
       end
 
       # From here on, two fibers may use the connection at once.
       def take_over : Nil
         io = @io
         @tls = Tls.new?(io) if io.is_a?(OpenSSL::SSL::Socket)
-        # what is written comes in large pieces already
-        io.sync = true if io.is_a?(IO::Buffered)
+        # what is written comes in large pieces already, and what is read goes to
+        # memory that is given up when the connection is idle
+        {io, socket}.each do |io|
+          next unless io.is_a?(IO::Buffered)
+          io.sync = true
+          io.read_buffering = false
+          Transport.drop_buffers(io) if io.is_a?(Socket)
+        end
+      end
+
+      # The standard library keeps a socket's buffers, 32 KB each, until it is
+      # closed, and has no use for them from here on.
+      protected def self.drop_buffers(io : Socket) : Nil
+        left = io.@in_buffer_rem
+        # what was read already will be read from this
+        pointerof(io.@in_buffer_rem).value = left.empty? ? Bytes.empty : left.dup
+        pointerof(io.@in_buffer).value = Pointer(UInt8).null
+        pointerof(io.@out_buffer).value = Pointer(UInt8).null if io.@out_count == 0
       end
 
       # Many frames are small, and must not wait until the client has
@@ -27,6 +76,16 @@ module HTTP2
         socket.as?(TCPSocket).try(&.tcp_nodelay=(true))
       rescue IO::Error
         # the client is gone already
+      end
+
+      # Only makes a difference to how soon urgent responses arrive: if the
+      # system can't, the rest works all the same.
+      private def limit_unsent : Nil
+        {% if flag?(:linux) %}
+          return unless socket = self.socket.as?(TCPSocket)
+          size = LibC::Int.new(UNSENT_SIZE)
+          LibC.setsockopt(socket.fd, LibC::IPPROTO_TCP, LibC::HTTP2_TCP_NOTSENT_LOWAT, pointerof(size).as(Void*), sizeof(LibC::Int))
+        {% end %}
       end
 
       # The socket below TLS.
@@ -61,17 +120,13 @@ module HTTP2
         io.write_timeout = span if io.responds_to?(:write_timeout=)
       end
 
-      # Fills *slice* before *deadline*. False when the client is gone.
-      def read(slice : Bytes, deadline : Time::Instant) : Bool
-        until slice.empty?
-          left = deadline - Time.instant
-          raise IO::TimeoutError.new("read timed out") unless left.positive?
-          self.read_timeout = left
-          count = (@tls || @io).read(slice)
-          return false if count == 0
-          slice += count
-        end
-        true
+      # Reads what there is, and waits until *deadline* when there is nothing.
+      # Returns 0 when the client is gone.
+      def read(slice : Bytes, deadline : Time::Instant) : Int32
+        left = deadline - Time.instant
+        raise IO::TimeoutError.new("read timed out") unless left.positive?
+        self.read_timeout = left
+        (@tls || @io).read(slice)
       end
 
       # Sends *slice*.
@@ -81,9 +136,15 @@ module HTTP2
         io.flush
       end
 
-      # Gives up memory that is only there to be used again.
-      def rest : Nil
-        @tls.try(&.rest)
+      # Gives up memory that is only there to be used again. For the fiber that
+      # reads.
+      def rest_reading : Nil
+        @tls.try(&.rest_reading)
+      end
+
+      # The same for the fiber that writes.
+      def rest_writing : Nil
+        @tls.try(&.rest_writing)
       end
 
       # Ends the wait of the fiber that reads.

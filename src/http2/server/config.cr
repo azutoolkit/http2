@@ -1,3 +1,5 @@
+require "../pace"
+
 module HTTP2
   class Server
     # What a server allows its clients. The defaults are safe for a server
@@ -21,6 +23,15 @@ module HTTP2
       # Bytes of a response a handler may write ahead of the client. Writes wait
       # once there are more.
       property send_buffer_size : Int32 = 65_536
+
+      # What `connection_window_size` may grow to for an upload from far away,
+      # which gets no more than one window through in each round trip. This much
+      # is kept in memory when its handler stops reading.
+      property max_connection_window_size : Int32 = 4_194_304
+
+      # Memory all responses of a connection may use for that. Once it is used
+      # up, each may still write one frame (16 KiB) ahead.
+      property connection_send_buffer_size : Int32 = 524_288
 
       # Time for the client's preface and its first SETTINGS frame. In an
       # `HTTP::Server`, also for the TLS handshake, whatever comes after it.
@@ -73,6 +84,11 @@ module HTTP2
       # Whether to refuse TLS connections RFC 9113, section 9.2, calls inadequate:
       # below TLS 1.2, or with a cipher suite of its appendix A.
       property? require_adequate_tls : Bool = true
+
+      # The patience of these limits with one client.
+      protected def pace : Pace
+        Pace.new(@stall_timeout, @min_transfer_rate)
+      end
     end
   end
 end

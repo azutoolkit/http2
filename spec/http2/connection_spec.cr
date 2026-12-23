@@ -342,11 +342,108 @@ describe HTTP2::Connection do
         peer.output.each { |frame| window += frame.number if frame.stream_id == 1 }
         most = Math.max(most, window)
       end
-      most.should eq(60_000)
+      # less what was read since the client was last told
+      most.should be_close(60_000, 5_000)
+      most.should be <= 60_000
       # one that does not read gets no more than it had
       peer.request!(3, Peer::POST, end_stream: false)
       peer.data(3, "a" * 10_000)
       peer.said.should be_empty
+    end
+
+    it "widens the connection's window for an upload from far away, up to a limit" do
+      # the window after 20 rounds of what the client may send, each a round trip long
+      after = ->(round_trip : Time::Span, limit : Int32, reads : Bool) do
+        peer = Peer.new(stream_window_size: 10_000, connection_window_size: 80_000, max_connection_window_size: limit)
+        peer.settings
+        peer.output
+        sleep round_trip
+        peer.settings_ack
+        stream = peer.request!(1, Peer::POST, end_stream: false)
+        window, stream_window = 80_000, 10_000
+        20.times do
+          size = Math.min(window, stream_window)
+          (1..size).each_slice(10_000) { |part| peer.data(1, "a" * part.size) }
+          window -= size
+          stream_window -= size
+          read_all(peer, stream) if reads
+          peer.output.each { |frame| frame.stream_id == 1 ? (stream_window += frame.number) : (window += frame.number) }
+        end
+        window
+      end
+      after.call(50.milliseconds, 300_000, true).should be_close(300_000, 150_000)
+      after.call(50.milliseconds, 80_000, true).should be <= 80_000
+      # a line this short needs no more
+      after.call(Time::Span.zero, 300_000, true).should be <= 80_000
+      # nor does a handler that reads nothing get more
+      after.call(50.milliseconds, 300_000, false).should eq(70_000)
+    end
+
+    it "tells who waits for a stream of what changed just before" do
+      peer = Peer.ready
+      stream = peer.request!(1, Peer::POST, end_stream: false)
+      peer.connection.read(stream, Bytes.new(1)).should be_nil
+      peer.data(1, "a")
+      stream.wait_readable(1.second)
+
+      peer.respond(stream)
+      while peer.connection.write(stream, Bytes.new(16_384)) > 0
+      end
+      peer.output
+      stream.wait_writable(1.second)
+
+      peer.connection.answered?(stream, or_wait: true).should be_false
+      peer.reset(1)
+      stream.wait_writable(1.second)
+      expect_raises(IO::Error, "cancelled") { peer.connection.answered?(stream) }
+    end
+
+    it "keeps no field of a header block, whatever becomes of it" do
+      peer = Peer.ready(max_header_list_size: 1000)
+      secret = {"authorization", "secret"}
+      stream = peer.request!(1, Peer::POST + [secret], end_stream: false)
+      stream.request.headers["Authorization"].should eq("secret")
+      peer.connection.@fields.should be_empty
+      peer.request(1, [secret])                                              # trailers
+      peer.request(3, Peer::GET + [secret, {"X", "1"}]).should be_nil        # malformed
+      peer.request(5, Peer::GET + [secret, {"x", "1" * 1000}]).should be_nil # over the limit
+      peer.connection.@fields.should be_empty
+      peer.request!(7).request.headers.has_key?("Authorization").should be_false
+    end
+
+    it "makes little for a request and its response" do
+      peer = Peer.ready
+      peer.window_update(0, 10_000_000)
+      body, output = Bytes.new(40_000), IO::Memory.new
+      serve = ->(id : Int32) do
+        stream = peer.request!(id)
+        peer.respond(stream, end_stream: false)
+        peer.connection.write(stream, body)
+        peer.connection.finish(stream)
+        output.clear
+        peer.connection.take(output, 100_000)
+      end
+      10.times { |i| serve.call(2 * i + 1) }
+      before = GC.stats.total_bytes
+      100.times { |i| serve.call(2 * i + 21) }
+      ((GC.stats.total_bytes - before) // 100).should be < 5_000
+      # after a pause nothing is kept
+      peer.connection.rest
+      peer.connection.@spare.take(65_536).should be_nil
+    end
+
+    it "sends first what a response calls urgent, whatever the client says" do
+      peer = Peer.ready
+      images, styles = peer.request!(1), peer.request!(3)
+      peer.connection.respond(images, [{":status", "200"}], end_stream: false)
+      peer.connection.respond(styles, [{":status", "200"}], end_stream: false, priority: "u=1")
+      peer.output
+      [images, styles].each { |stream| peer.connection.write(stream, Bytes.new(20_000)) }
+      peer.output(room: 16_384).map(&.stream_id).should eq([3])
+      # a later word of the client counts for what the response did not say
+      peer.priority_update(3, "u=6, i")
+      styles.priority.should eq(HTTP2::Priority.new(1, true))
+      peer.output.map(&.stream_id).should eq([3, 1, 1])
     end
 
     it "takes turns between streams" do
@@ -440,6 +537,17 @@ describe HTTP2::Connection do
         end
         peer.said.select(&.starts_with?("DATA")).should eq(["DATA 1 10", "DATA 3 10", "DATA 5 10"])
       end
+    end
+
+    it "are taken or not whatever the handler does to the headers" do
+      peer = Peer.ready
+      own = peer.request!(1, Peer::GET)
+      own.request.headers["Via"] = "a"
+      forwarded = peer.request!(3, Peer::GET + [{"via", "a"}])
+      forwarded.request.headers.clear
+      {1, 3}.each { |id| peer.priority_update(id, "u=1") }
+      own.priority.urgency.should eq(1)
+      forwarded.priority.urgency.should eq(3)
     end
 
     it "change with PRIORITY_UPDATE, which may come before the request" do
@@ -668,5 +776,53 @@ describe HTTP2::Connection do
 
     peer.connection.rest
     streams.sum(&.received.capacity).should eq(0)
+  end
+
+  describe "with many responses waiting" do
+    it "keeps little memory for them, and sends every one whole" do
+      peer = Peer.ready
+      streams = Array.new(100) { |i| peer.request!(2 * i + 1).tap { |stream| peer.respond(stream) } }
+      left = streams.to_h { |stream| {stream, 200_000} }
+      chunk = Bytes.new(65_536)
+      write = -> do
+        left.each do |stream, size|
+          while size > 0 && (count = peer.connection.write(stream, chunk[0, Math.min(size, chunk.size)])) > 0
+            size -= count
+          end
+          peer.connection.finish(stream) if size == 0 && !stream.ending?
+          left[stream] = size
+        end
+      end
+
+      write.call
+      streams.min_of(&.outgoing.size).should eq(16_384)
+      held = [] of Int32
+      sent = Hash(UInt32, Int32).new(0)
+      400.times do |i|
+        streams.each { |stream| peer.window_update(stream.id, 200_000) } if i == 0
+        peer.window_update(0, 60_000)
+        peer.output.each { |frame| sent[frame.stream_id] += frame.payload.size if frame.name == "DATA" }
+        write.call
+        held << streams.sum(&.outgoing.capacity)
+      end
+      held.max.should be <= 524_288 + 100 * 16_384
+      sent.values.should eq(Array.new(100, 200_000))
+      peer.connection.@outgoing_memory.should eq(0)
+    end
+
+    it "gives back the memory of those that were cancelled" do
+      peer = Peer.ready
+      8.times do |i|
+        stream = peer.request!(2 * i + 1)
+        peer.respond(stream)
+        peer.connection.write(stream, Bytes.new(65_536)).should eq(65_536)
+      end
+      late = peer.request!(17)
+      peer.respond(late)
+      peer.connection.write(late, Bytes.new(65_536)).should eq(16_384)
+      peer.connection.write(late, Bytes.new(65_536)).should eq(0)
+      peer.reset(1)
+      peer.connection.write(late, Bytes.new(65_536)).should be > 0
+    end
   end
 end

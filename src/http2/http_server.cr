@@ -30,17 +30,21 @@ class HTTP::Server
   private def handle_client(io : IO)
     io.sync = false if io.is_a?(IO::Buffered)
     if io.is_a?(OpenSSL::SSL::Socket::Server)
+      # the socket's 32 KB are for HTTP/1: HTTP/2 brings its own memory
+      socket = io.@bio.to_reference.io.as?(Socket)
       begin
+        socket.try &.read_buffering = false
         within_handshake_timeout(io) { io.accept }
       rescue ex
         Log.debug(exception: ex) { "Error during SSL handshake" }
         return
       end
       return serve_http2(io) if io.alpn_protocol == "h2"
+      socket.try &.read_buffering = true
     elsif http2_cleartext? && http2_preface?(io)
       return serve_http2(io)
     end
-    @processor.process(io)
+    serve_http1(io)
   ensure
     begin
       io.close
@@ -64,9 +68,17 @@ class HTTP::Server
     done.try(&.close)
   end
 
+  # Not inlined, like the next: it needs 32 KB on the stack, which an HTTP/2
+  # connection would hold too.
+  @[NoInline]
+  private def serve_http1(io : IO) : Nil
+    @processor.process(io)
+  end
+
   # No HTTP/1 request begins like this: the method PRI is reserved.
   private def http2_preface?(io : IO) : Bool
-    bytes = io.peek
+    first = uninitialized UInt8[4]
+    bytes = io.is_a?(Socket) ? HTTP2::Server::Transport.peek(io, first.to_slice) : io.peek
     return false unless bytes && bytes.size >= 4
     HTTP2::PREFACE.to_slice[0, 4] == bytes[0, 4]
   rescue IO::Error

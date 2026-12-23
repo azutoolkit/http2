@@ -4,7 +4,7 @@ require "../../src/http2/byte_queue"
 describe HTTP2::ByteQueue do
   it "gives back what was written, whatever the sizes" do
     random = Random.new(7)
-    queue = HTTP2::ByteQueue.new
+    queue = HTTP2::ByteQueue.new(HTTP2::ByteQueue::Spare.new(100_000))
     expected = Deque(UInt8).new
     5000.times do
       case random.rand(10)
@@ -24,6 +24,8 @@ describe HTTP2::ByteQueue do
         queue.skip(bytes.size)
       else
         next unless random.rand(50) == 0
+        # large enough for memory that is used again
+        queue.write(Bytes.new(20_000)) if random.next_bool
         queue.clear
         expected.clear
       end
@@ -43,6 +45,33 @@ describe HTTP2::ByteQueue do
     queue.capacity.should eq(0)
     queue.write(Bytes[1, 2])
     queue.peek(2).should eq(Bytes[1, 2])
+  end
+
+  it "leaves its memory to the next one of the same size, up to a limit" do
+    spare = HTTP2::ByteQueue::Spare.new(100_000)
+    fill = ->(size : Int32) do
+      queue = HTTP2::ByteQueue.new(spare)
+      queue.write(Bytes.new(size))
+      queue
+    end
+    first, second = fill.call(65_536), fill.call(60_000)
+    memory = [first, second].map(&.peek(1).to_unsafe)
+    [first, second].each(&.clear)
+    # there was no room for the second
+    third, fourth = fill.call(65_536), fill.call(65_536)
+    third.peek(1).to_unsafe.should eq(memory[0])
+    memory.should_not contain(fourth.peek(1).to_unsafe)
+    # too small for what was kept, and what is small is not kept
+    third.clear
+    fill.call(20_000).peek(1).to_unsafe.should_not eq(memory[0])
+    spare.take(65_536).should_not be_nil
+    spare.take(65_536).should be_nil
+    fill.call(100).clear
+    spare.take(128).should be_nil
+    third.write(Bytes.new(65_536))
+    third.clear
+    spare.clear
+    spare.take(65_536).should be_nil
   end
 
   it "shows something when there is something" do

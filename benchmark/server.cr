@@ -6,7 +6,11 @@
 # Prints its port.
 require "../src/http2/server"
 
-CHUNK = Bytes.new(65_536, 'x'.ord.to_u8)
+CHUNK   = Bytes.new(65_536, 'x'.ord.to_u8)
+HEADERS = Array.new(30) { |i| {"X-Field-#{i}", "value #{i}"} }
+
+# The threads it runs on: one, unless it is told how many.
+Fiber::ExecutionContext.default.resize(Fiber::ExecutionContext.default_workers_count) if ENV["CRYSTAL_WORKERS"]?
 
 server = HTTP::Server.new do |context|
   request, response = context.request, context.response
@@ -22,11 +26,13 @@ server = HTTP::Server.new do |context|
   when "/upload"
     request.body.try(&.skip_to_end)
   when "/headers"
-    30.times { |i| response.headers["x-field-#{i}"] = "value #{i}" }
+    HEADERS.each { |name, value| response.headers[name] = value }
     response.print "ok"
   when "/allocated"
     # bytes allocated since the start
     response.print GC.stats.total_bytes
+  when "/collections"
+    response.print GC.prof_stats.gc_no
   else
     response.content_type = "text/plain"
     response.print "Hello, World!"

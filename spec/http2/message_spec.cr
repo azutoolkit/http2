@@ -98,6 +98,29 @@ describe HTTP2::Message do
     end
   end
 
+  it "makes nothing of response headers but the list of them, and their names in lower case" do
+    headers = HTTP::Headers.new
+    30.times { |i| headers["x-field-#{i}"] = "value #{i}" }
+    HTTP2::Message.response(HTTP::Status::OK, headers)
+    before = GC.stats.total_bytes
+    100.times { HTTP2::Message.response(HTTP::Status::OK, headers) }
+    ((GC.stats.total_bytes - before) // 100).should be < 1000
+  end
+
+  it "goes through the fields of a response without a list" do
+    headers = HTTP::Headers{"Content-Type" => "text/plain", "x-one" => ["1", " 2 "]}
+    fields = HTTP2::Message::ResponseFields.new(HTTP::Status::OK, headers)
+    fields.to_a.should eq([{":status", "200"}, {"content-type", "text/plain"}, {"x-one", "1"}, {"x-one", "2"}])
+    fields.to_a.should eq(HTTP2::Message.response(HTTP::Status::OK, headers))
+    HTTP2::Message::ResponseFields.new(HTTP::Status.new(799), headers).first.should eq({":status", "799"})
+
+    plain = HTTP2::Message::ResponseFields.new(HTTP::Status::OK, HTTP::Headers{"Content-Type" => "a", "x-one" => "1"})
+    size = 0
+    before = GC.stats.total_bytes
+    1000.times { plain.each { |name, value| size += name.bytesize + value.bytesize } }
+    (GC.stats.total_bytes - before).should be < 1000
+  end
+
   it "makes lowercase response fields without those of a connection" do
     headers = HTTP::Headers{"Content-Type" => "text/plain", "Connection" => "close", "Transfer-Encoding" => "chunked", "Set-Cookie" => ["a=1", "b=2"]}
     HTTP2::Message.response(HTTP::Status::NOT_FOUND, headers).should eq(

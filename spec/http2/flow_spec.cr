@@ -15,30 +15,30 @@ describe HTTP2::Flow do
   end
 
   describe HTTP2::Flow::ReceiveWindow do
-    it "gives the peer what was dealt with, once it is half of the window" do
+    it "gives the peer what was dealt with, once it is a quarter of the window" do
       window = HTTP2::Flow::ReceiveWindow.new(100)
       window.receive(100).should be_true
       window.receive(1).should be_false
-      window.reclaim(49).should eq(0)
-      window.reclaim(1).should eq(50)
-      window.available.should eq(50)
-      window.reclaim(50).should eq(50)
+      window.reclaim(24) { 0 }.should eq(0)
+      window.reclaim(1) { 0 }.should eq(25)
+      window.available.should eq(25)
+      window.reclaim(75) { 0 }.should eq(75)
       window.available.should eq(100)
     end
 
     it "doubles up to a limit" do
       window = HTTP2::Flow::ReceiveWindow.new(100)
       window.receive(100)
-      window.reclaim(40, 300).should eq(0)
-      window.reclaim(60, 300).should eq(200)
+      window.reclaim(20) { 300 }.should eq(0)
+      window.reclaim(80) { 300 }.should eq(200)
       window.receive(200)
-      window.reclaim(200, 300).should eq(300)
+      window.reclaim(200) { 300 }.should eq(300)
       window.receive(300)
-      window.reclaim(300, 300).should eq(300)
+      window.reclaim(300) { 300 }.should eq(300)
     end
 
     it "sends no update of zero" do
-      HTTP2::Flow::ReceiveWindow.new(1).reclaim(0).should eq(0)
+      HTTP2::Flow::ReceiveWindow.new(1).reclaim(0) { 0 }.should eq(0)
     end
 
     it "changes with the initial window size" do
@@ -47,7 +47,7 @@ describe HTTP2::Flow do
       window.resize(50)
       window.available.should eq(-30)
       window.receive(1).should be_false
-      window.reclaim(80).should eq(80)
+      window.reclaim(80) { 0 }.should eq(80)
       window.available.should eq(50)
     end
   end

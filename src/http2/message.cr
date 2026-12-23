@@ -15,6 +15,9 @@ module HTTP2
     # out of responses (RFC 9113, section 8.2.2).
     CONNECTION_FIELDS = {"connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"}
 
+    # Made once.
+    private STATUSES = Array.new(500) { |i| (i + 100).to_s }
+
     # The head of a request. *resource* is the authority for CONNECT and the
     # path otherwise.
     record Request, method : String, resource : String, headers : HTTP::Headers, content_length : UInt64?
@@ -82,15 +85,61 @@ module HTTP2
       headers
     end
 
-    # The fields of a response.
-    def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
-      fields = [{":status", status.code.to_s}]
-      headers.each do |name, values|
-        name = name.downcase
-        next if CONNECTION_FIELDS.includes?(name)
-        values.each { |value| fields << {name, value.strip(" \t")} }
+    # The fields of a response, without a list of them. Nothing here may raise:
+    # an encoder that stops within a block has lost its peer.
+    struct ResponseFields
+      include Enumerable({String, String})
+
+      def initialize(@status : HTTP::Status, @headers : HTTP::Headers)
       end
+
+      def each(& : {String, String} ->) : Nil
+        yield({":status", STATUSES[@status.code - 100]? || @status.code.to_s})
+        # what `HTTP::Headers` has to go through them makes an array of every value
+        @headers.@hash.each do |key, values|
+          name = Message.lowercase(key.name)
+          next if CONNECTION_FIELDS.includes?(name)
+          case values
+          in String        then yield({name, Message.trim(values)})
+          in Array(String) then values.each { |value| yield({name, Message.trim(value)}) }
+          end
+        end
+      end
+    end
+
+    # The same as a list.
+    def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
+      fields = Fields.new(headers.@hash.size + 1)
+      ResponseFields.new(status, headers).each { |field| fields << field }
       fields
+    end
+
+    # Most names are written like `Content-Type`. The usual ones are not made
+    # again; a hash of more names costs more than it saves.
+    protected def self.lowercase(name : String) : String
+      case name
+      when "Content-Type"   then return "content-type"
+      when "Content-Length" then return "content-length"
+      when "Cache-Control"  then return "cache-control"
+      end
+      return name if name.to_slice.none? { |byte| uppercase?(byte) }
+      String.new(name.bytesize) do |buffer|
+        name.to_slice.each_with_index { |byte, i| buffer[i] = uppercase?(byte) ? byte | 0x20 : byte }
+        {name.bytesize, 0}
+      end
+    end
+
+    private def self.uppercase?(byte : UInt8) : Bool
+      0x41 <= byte <= 0x5a
+    end
+
+    protected def self.trim(value : String) : String
+      return value if value.empty? || !(space?(value.byte_at(0)) || space?(value.byte_at(value.bytesize - 1)))
+      value.strip(" \t")
+    end
+
+    private def self.space?(byte : UInt8) : Bool
+      byte.in?(0x20, 0x09)
     end
 
     private def self.once(name : String, current : String?, value : String) : String
@@ -107,14 +156,14 @@ module HTTP2
 
     private def self.check_name(name : String) : Nil
       # uppercase letters are not allowed (RFC 9113, section 8.2.1)
-      raise Malformed.new("invalid field name") unless token?(name) && name.each_byte.none? { |byte| 0x41 <= byte <= 0x5a }
+      raise Malformed.new("invalid field name") unless token?(name) && name.to_slice.none? { |byte| uppercase?(byte) }
       raise Malformed.new("field of an HTTP/1 connection") if CONNECTION_FIELDS.includes?(name)
     end
 
     private def self.check_value(name : String, value : String) : Nil
       raise Malformed.new("te other than trailers") if name == "te" && value != "trailers"
       return if value.empty?
-      if value.byte_at(0).in?(0x20, 0x09) || value.byte_at(value.bytesize - 1).in?(0x20, 0x09)
+      if space?(value.byte_at(0)) || space?(value.byte_at(value.bytesize - 1))
         raise Malformed.new("field value with a space at an end")
       end
       value.each_byte do |byte|
@@ -131,7 +180,7 @@ module HTTP2
       host = hosts.try(&.first)
 
       if authority
-        raise Malformed.new("invalid :authority") if authority.includes?('@') || authority.each_byte.any? { |byte| byte <= 0x20 }
+        raise Malformed.new("invalid :authority") if authority.includes?('@') || authority.to_slice.any? { |byte| byte <= 0x20 }
         raise Malformed.new("Host differs from :authority") if host && host.compare(authority, case_insensitive: true) != 0
         headers["Host"] = authority
       elsif required
@@ -141,13 +190,13 @@ module HTTP2
 
     private def self.check_path(path : String, method : String) : Nil
       return if path == "*" && method == "OPTIONS"
-      raise Malformed.new("invalid :path") if !path.starts_with?('/') || path.each_byte.any? { |byte| byte <= 0x20 }
+      raise Malformed.new("invalid :path") if !path.starts_with?('/') || path.to_slice.any? { |byte| byte <= 0x20 }
     end
 
     private def self.content_length(headers : HTTP::Headers) : UInt64?
       return unless values = headers.get?("Content-Length")
       value = values.first
-      unless values.all?(value) && value.bytesize.in?(1..19) && value.each_byte.all? { |byte| 0x30 <= byte <= 0x39 }
+      unless values.all?(value) && value.bytesize.in?(1..19) && value.to_slice.all? { |byte| 0x30 <= byte <= 0x39 }
         raise Malformed.new("invalid content-length")
       end
       value.to_u64
@@ -155,7 +204,7 @@ module HTTP2
 
     private def self.token?(text : String) : Bool
       return false if text.empty?
-      text.each_byte.all? do |byte|
+      text.to_slice.all? do |byte|
         case byte
         when 0x30..0x39, 0x41..0x5a, 0x61..0x7a then true
         else                                         "!#$%&'*+-.^_`|~".to_slice.includes?(byte)

@@ -17,6 +17,21 @@ private def tls_pair(accept = true) : {OpenSSL::SSL::Socket::Server, Channel(Ope
   {OpenSSL::SSL::Socket::Server.new(ours, Certificate.context, sync_close: true, accept: accept), connected}
 end
 
+# Reads records from the network until they make up *size* bytes. Returns their sizes.
+private def records(client : OpenSSL::SSL::Socket::Client, size : Int32) : Array(Int32)
+  io = client.@bio.to_reference.io
+  sizes = [] of Int32
+  # each has 17 bytes more than its content (TLS 1.3 with AES-GCM or ChaCha20)
+  while sizes.sum < size
+    header = Bytes.new(5)
+    io.read_fully(header)
+    length = IO::ByteFormat::BigEndian.decode(UInt16, header[3, 2]).to_i
+    io.skip(length)
+    sizes << length - 17
+  end
+  sizes
+end
+
 describe HTTP2::Server::Tls do
   it "carries bytes both ways, to the end" do
     socket, connected = tls_pair
@@ -28,6 +43,18 @@ describe HTTP2::Server::Tls do
     client.read_fully(received)
     received.should eq(sent)
     client.read(Bytes.new(1)).should eq(0)
+  end
+
+  it "begins with small records, each of use to the client by itself, and again after a pause" do
+    socket, connected = tls_pair
+    client = connected.receive
+    tls = HTTP2::Server::Tls.new(socket)
+    spawn { tls.write(Bytes.new(6)); tls.write(Bytes.new(100_000)); tls.rest_writing; tls.write(Bytes.new(2000)) }
+    # what the server sent to end the handshake
+    client.read_fully(Bytes.new(6))
+    # 65,530 bytes in small ones, then the rest
+    records(client, 100_000).should eq([1300] * 50 + [530] + [16_384, 16_384, 1702])
+    records(client, 2000).should eq([1300, 700])
   end
 
   it "says when the client ended, with a word or without" do

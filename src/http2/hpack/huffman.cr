@@ -67,19 +67,34 @@ module HTTP2::HPACK::Huffman
   end
 
   def self.encode(io : IO, text : String) : Nil
+    chunk = uninitialized UInt8[64]
+    size = 0
+    # the last *count* bits are still to be written: less than 32, to which the
+    # longest code adds 30
     pending = 0_u64
     count = 0
     text.each_byte do |byte|
       code, length = CODES.unsafe_fetch(byte)
       pending = (pending << length) | code
       count += length
-      while count >= 8
-        count -= 8
-        io.write_byte((pending >> count).to_u8!)
+      next if count < 32
+
+      count -= 32
+      IO::ByteFormat::BigEndian.encode((pending >> count).to_u32!, chunk.to_slice[size, 4])
+      size += 4
+      if size == chunk.size
+        io.write(chunk.to_slice)
+        size = 0
       end
     end
-    # padded with the first bits of the end-of-string code: ones
-    io.write_byte(((pending << (8 - count)) | (0xff >> count)).to_u8!) if count > 0
+
+    if count > 0
+      # padded with the first bits of the end-of-string code: ones
+      last = (pending << (32 - count)) | (UInt32::MAX >> count)
+      IO::ByteFormat::BigEndian.encode(last.to_u32!, chunk.to_slice[size, 4])
+      size += (count + 7) // 8
+    end
+    io.write(chunk.to_slice[0, size])
   end
 
   # Raises `HPACK::Error` when *bytes* is not the encoding of a string.

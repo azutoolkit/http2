@@ -64,14 +64,19 @@ class Client
 
   # Sends a request. Returns its stream.
   def request(method : String, path : String, headers = {} of String => String, body : String? = nil, end_stream = true) : UInt32
+    id = write_request(@io, method, path, headers, end_stream && body.nil?)
+    @io.flush
+    data(id, body, end_stream) if body
+    id
+  end
+
+  # Writes the head of the next request to *io*. Returns its stream.
+  def write_request(io : IO, method : String, path : String, headers = {} of String => String, last = true) : UInt32
     id = @next_id
     @next_id += 2
     fields = [{":method", method}, {":scheme", "http"}, {":authority", "example.com"}, {":path", path}]
     headers.each { |name, value| fields << {name, value} }
-    last = end_stream && body.nil?
-    HTTP2::Frame.write_headers(@io, id, @encoder.encode(fields), last, 16_384)
-    @io.flush
-    data(id, body, end_stream) if body
+    HTTP2::Frame.write_headers(io, id, @encoder.encode(fields), last, 16_384)
     id
   end
 

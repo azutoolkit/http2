@@ -50,6 +50,13 @@ as urgent, the ones the client can use in parts share half of the connection, an
 the other. The priority of a request with `Via`, `Forwarded` or `X-Forwarded-For` does not count: a proxy may carry several
 clients on one connection, and none may push the others back.
 
+A handler that knows better sets the same header in its response, for example for a style sheet that a browser did not
+call urgent. What it leaves out stays as the client wants it:
+
+```crystal
+context.response.headers["Priority"] = "u=1"
+```
+
 A handler can tell the client what to load before the response is ready, with 103 Early Hints:
 
 ```crystal
@@ -70,7 +77,9 @@ to the Internet.
 | `max_concurrent_streams` | 100 | requests at once on a connection; also how many handlers run for it |
 | `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
 | `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers; one whose handler keeps up may use three quarters of the connection's |
+| `max_connection_window_size` | 4 MiB | what the connection's window may grow to for an upload from so far away that it would wait otherwise |
 | `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
+| `connection_send_buffer_size` | 512 KiB | memory for that of all responses of a connection; above it, each still gets one frame (16 KiB) |
 | `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |
 | `read_timeout` | 30 s | the rest of a frame, or of a header section |
 | `write_timeout` | 30 s | one write to the socket; also all that is left to send once a connection has ended |
@@ -83,6 +92,21 @@ to the Internet.
 | `control_burst`, `control_rate` | 1000, 33/s | PING, SETTINGS, PRIORITY, empty and unknown frames, needless WINDOW_UPDATEs; PRIORITY_UPDATE has a count of its own |
 | `max_queued_replies` | 1000 | answers waiting for a client that does not read |
 | `require_adequate_tls?` | true | refuse what RFC 9113, section 9.2, calls inadequate |
+
+## Statistics
+
+`HTTP2::Server#stats` counts the connections and requests served, and why connections ended: the client left, was
+idle, was too slow, broke the protocol or caused a flood; the server was shut down; or there was an internal error.
+
+```crystal
+stats = server.http2_server.stats
+stats.open                                   # connections now
+stats.requests                               # since the start
+stats.ended[HTTP2::Server::Ending::Flood]    # connections
+```
+
+A client disconnected for a flood is logged as a warning, one every ten seconds at most, and an internal error as an
+error. Other reasons are logged at the debug level. The logger is `http2.server`.
 
 ## What is not implemented
 
@@ -105,15 +129,31 @@ to the Internet.
 ## Design
 
 `HTTP2::Connection` holds the protocol and touches no socket: frames go in, frames come out, so that every rule can be
-tested without a network. `HTTP2::Server` gives it one fiber that reads, one that writes, and one for each request.
+tested without a network. `HTTP2::Server` gives it one fiber that reads, one for each request, and one that writes, which
+ends when the connection is idle and is started again for the next thing to send.
 
 Those fibers may run on several threads. OpenSSL does not allow two calls at once on one connection, so
 `HTTP2::Server::Tls` makes them one at a time and waits for the network between them, not within. It cannot when the
 kernel does the encryption (`SSL_OP_ENABLE_KTLS`, off by default): keep the server on one thread then.
 
-Memory that is used over and over, for responses and for what is written, stays with its connection and is given up after
-a second of quiet. It never moves to another connection. `benchmark/run [REVISION]` counts instructions and allocations
-and takes the time, next to those of another revision.
+Over TLS, the first 64 KB of a connection, and of what comes after a pause, go out in records of the size of a packet. A
+client can use the first of them at once, while a large record would keep it waiting for a round trip more.
+
+A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
+urgent one does not wait behind megabytes that are out of reach.
+
+Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
+is given up after a second of quiet. It never moves to another connection.
+
+What is left of an idle connection is its state, about 5 KB, and one fiber that waits, with a page of stack (4 KB) in use.
+It waits without a buffer: the first bytes that come are read onto the stack, and only then there is memory for more. The
+32 KB that the standard library reads a socket into are only there for HTTP/1. OpenSSL keeps about 15 KB more, though it
+gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets). The garbage collector keeps free memory between what
+is in use, so that the server takes 20 to 30 KB for each idle connection in cleartext and 40 to 60 KB over TLS. No timer
+runs for it: `idle_timeout` is a limit on its wait.
+
+`benchmark/run [REVISION]` counts instructions and allocations, takes the time and measures idle connections, next to those
+of another revision.
 
 The defences and the scheduling owe ideas, not code, to four implementations worth reading: Rust's
 [http2](https://docs.rs/http2), [Netty](https://netty.io), [h2o](https://github.com/h2o/h2o) and Go's
