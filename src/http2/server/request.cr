@@ -5,13 +5,30 @@ module HTTP2
     # The standard library's request. A subclass, because `HTTP::Request#version=`
     # takes the versions of HTTP/1 only.
     class Request < HTTP::Request
+      # Whether other requests have the same headers, until somebody may change them.
+      @shares_headers = true
+
+      # Not with what the class above does: all of it was checked. Handlers may
+      # read the addresses here or in the context, as in HTTP/1.
       # :nodoc:
-      def self.new(head : Message::Request, body : IO?, remote_address : Socket::Address?, local_address : Socket::Address?) : Request
-        # without *internal* it would copy the headers: nothing else reads them
-        # from here on
-        request = new(head.method, head.resource, head.headers, body, internal: nil)
-        request.received_over_http2(remote_address, local_address)
-        request
+      def initialize(head : Message::Request, @body : IO?, @remote_address : Socket::Address?, @local_address : Socket::Address?)
+        @method = head.method
+        @resource = head.resource
+        @headers = head.headers
+        @version = "HTTP/2.0"
+      end
+
+      def headers : HTTP::Headers
+        if @shares_headers
+          @headers = Message.copy(@headers)
+          @shares_headers = false
+        end
+        @headers
+      end
+
+      def headers=(@headers : HTTP::Headers) : HTTP::Headers
+        @shares_headers = false
+        @headers
       end
 
       # Without a `URI`, which most handlers need for nothing else, when the target
@@ -19,11 +36,6 @@ module HTTP2
       def path : String
         return super if @uri || !@resource.starts_with?('/') || @resource.to_slice.any? { |byte| byte.in?('?'.ord, '#'.ord) }
         @resource
-      end
-
-      # Handlers may read the addresses here or in the context, as in HTTP/1.
-      protected def received_over_http2(@remote_address, @local_address) : Nil
-        @version = "HTTP/2.0"
       end
     end
   end

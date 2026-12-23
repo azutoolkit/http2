@@ -455,7 +455,9 @@ describe HTTP2::Connection do
       100.times { |i| serve.call(2 * i + 21) }
       ((GC.stats.total_bytes - before) // 100).should be < 5_000
       # after a pause nothing is kept
+      peer.connection.@heads.@known.should_not be_empty
       peer.connection.rest
+      peer.connection.@heads.@known.should be_empty
       peer.connection.@spare.take(65_536).should be_nil
     end
 

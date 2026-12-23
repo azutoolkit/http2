@@ -72,11 +72,23 @@ module HTTP2
       else
         raise Malformed.new("no :scheme") unless scheme
         raise Malformed.new("no :path") unless path
-        check_path(path, method)
+        check_target(path, method)
         resource = path
       end
 
       Request.new(method, resource, headers, length_given ? content_length(headers) : nil)
+    end
+
+    # Other headers with the same fields: a change to them is none to *headers*.
+    # :nodoc:
+    def self.copy(headers : HTTP::Headers) : HTTP::Headers
+      # faster than `HTTP::Headers#dup`, which adds one after the other and shares
+      # lists of values
+      copy = HTTP::Headers.new
+      hash = headers.@hash.dup
+      hash.each { |key, value| hash[key] = value.dup if value.is_a?(Array(String)) }
+      pointerof(copy.@hash).value = hash
+      copy
     end
 
     # Checks a trailer section and returns it as headers.
@@ -150,9 +162,13 @@ module HTTP2
 
     private def self.once(name : String, current : String?, value : String) : String
       raise Malformed.new("#{name} given twice") if current
+      check_pseudo(name, value)
+      value
+    end
+
+    private def self.check_pseudo(name : String, value : String) : Nil
       raise Malformed.new("empty #{name}") if value.empty?
       raise Malformed.new("invalid #{name}") if value.to_slice.any? { |byte| byte <= 0x20 || byte == 0x7f }
-      value
     end
 
     private def self.add(headers : HTTP::Headers, name : String, value : String) : Nil
@@ -193,7 +209,15 @@ module HTTP2
       hosts.first
     end
 
-    private def self.check_path(path : String, method : String) : Nil
+    # All that `request` asks of a path. Raises `Malformed`.
+    # :nodoc:
+    def self.check_path(path : String, method : String) : Nil
+      check_value(":path", path)
+      check_pseudo(":path", path)
+      check_target(path, method)
+    end
+
+    private def self.check_target(path : String, method : String) : Nil
       return if path == "*" && method == "OPTIONS"
       raise Malformed.new("invalid :path") unless path.starts_with?('/')
     end
