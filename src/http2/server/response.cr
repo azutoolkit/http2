@@ -131,8 +131,10 @@ module HTTP2
         end
       end
 
-      protected def send_end(size : Int64) : Nil
-        if body? && (expected = headers["Content-Length"]?) && expected != size.to_s
+      # The *size* of the body has to be what a handler said, if it did. Nothing
+      # is to check when it is *known*: then this server said it.
+      protected def send_end(size : Int64, known : Bool = false) : Nil
+        if !known && body? && (expected = headers["Content-Length"]?) && expected != size.to_s
           # the client must not take it for a whole response
           @connection.cancel(@stream, ErrorCode::INTERNAL_ERROR)
           raise IO::Error.new("response of #{size} bytes with a content-length of #{expected}")
@@ -181,14 +183,16 @@ module HTTP2
         # The whole response is here: its length is known.
         private def close_unstarted : Nil
           status = @response.status
+          known = false
           unless status.no_content? || status.not_modified? || @response.headers.has_key?("Content-Length")
             @response.content_length = @out_count
+            known = true
           end
           @out_count = 0 unless @response.body?
 
           if @out_count > 0
             flush
-            @response.send_end(@size)
+            @response.send_end(@size, known)
           elsif !@response.body? || @response.headers["Content-Length"] == "0"
             @response.send_headers(end_stream: true)
           else

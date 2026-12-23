@@ -388,7 +388,7 @@ describe HTTP2::Server do
       10.times { client.get("/") }
       alone = allocated(theirs, client, 1000, at_once: 1)
       together = allocated(theirs, client, 1000, at_once: 10)
-      Math.max(alone, together).should be < 2_350
+      Math.max(alone, together).should be < 2_150
       theirs.close
       done.receive
     end

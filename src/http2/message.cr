@@ -15,6 +15,9 @@ module HTTP2
     # out of responses (RFC 9113, section 8.2.2).
     CONNECTION_FIELDS = {"connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade"}
 
+    # Made once.
+    private STATUSES = Array.new(500) { |i| (i + 100).to_s }
+
     # The head of a request. *resource* is the authority for CONNECT and the
     # path otherwise.
     record Request, method : String, resource : String, headers : HTTP::Headers, content_length : UInt64?
@@ -86,7 +89,7 @@ module HTTP2
     def self.response(status : HTTP::Status, headers : HTTP::Headers) : Fields
       # what `HTTP::Headers` has to go through them makes an array of every value
       fields = Array({String, String}).new(headers.@hash.size + 1)
-      fields << {":status", status.code.to_s}
+      fields << {":status", STATUSES[status.code - 100]? || status.code.to_s}
       headers.@hash.each do |key, values|
         name = lowercase(key.name)
         next if CONNECTION_FIELDS.includes?(name)
@@ -98,8 +101,14 @@ module HTTP2
       fields
     end
 
-    # Most names are written like `Content-Type`.
+    # Most names are written like `Content-Type`. The usual ones are not made
+    # again; a hash of more names costs more than it saves.
     private def self.lowercase(name : String) : String
+      case name
+      when "Content-Type"   then return "content-type"
+      when "Content-Length" then return "content-length"
+      when "Cache-Control"  then return "cache-control"
+      end
       return name if name.to_slice.none? { |byte| uppercase?(byte) }
       String.new(name.bytesize) do |buffer|
         name.to_slice.each_with_index { |byte, i| buffer[i] = uppercase?(byte) ? byte | 0x20 : byte }
