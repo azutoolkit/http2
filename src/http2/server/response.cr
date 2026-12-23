@@ -18,6 +18,10 @@ module HTTP2
 
       private NOWHERE = Nowhere.new
 
+      # From this size on, what a handler writes at once is sent from where it is,
+      # and the handler waits for that. Copying less costs less than the wait.
+      SMALLEST_LOAN = Frame::DEFAULT_MAX_SIZE
+
       @stream_output : Output
       # Made for the first wait: most responses never do.
       @pace : Pace?
@@ -132,11 +136,38 @@ module HTTP2
       end
 
       protected def send_data(slice : Bytes) : Nil
+        return if slice.size >= SMALLEST_LOAN && lend(slice)
         until slice.empty?
           count = @connection.write(@stream, slice)
           slice += count
           wait_for_client if count == 0
         end
+      end
+
+      # Does not return, nor raise, while *slice* may still be read: the handler may
+      # use its memory for another client next.
+      private def lend(slice : Bytes) : Bool
+        return false unless @connection.lend(@stream, slice)
+        let_others_run
+        begin
+          until @connection.returned?(@stream)
+            wait_for_client
+          end
+        rescue ex : IO::TimeoutError
+          @connection.cancel(@stream, ErrorCode::CANCEL)
+          wait_for_return
+          raise ex
+        end
+        true
+      end
+
+      # What is being written now ends within the time limits for that.
+      private def wait_for_return : Nil
+        until @connection.returned?(@stream)
+          @stream.wait_writable
+        end
+      rescue IO::Error
+        # it was returned, and not sent
       end
 
       # The *size* of the body has to be what a handler said, if it did. Nothing

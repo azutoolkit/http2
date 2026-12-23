@@ -78,6 +78,25 @@ private def use_stack(depth : Int32) : Int32
   depth == 0 ? room[0].to_i : use_stack(depth - 1) + room[1]
 end
 
+# How many of the next *size* bytes of this fiber's stack `use_stack` wrote.
+@[NoInline]
+private def left_by_use_stack(size : Int32) : Int32
+  here = 0
+  (Pointer(UInt8).new(pointerof(here).address) - size).to_slice(size - 512).count(0xAA_u8)
+end
+
+# Leaves 64 MB that nobody uses.
+@[NoInline]
+private def fill_memory : Int32
+  Array.new(64) { Bytes.new(1_048_576, 1_u8) }.size
+end
+
+# What the garbage collector has from the system, in use or not.
+private def memory_held : Int64
+  stats = GC.prof_stats
+  stats.heap_size.to_i64 - stats.unmapped_bytes.to_i64
+end
+
 private def memory_in_use : Int64
   GC.collect
   stats = GC.stats
@@ -469,7 +488,7 @@ describe HTTP2::Server do
         sessions = server.http2_server.@sessions
         eventually(5.seconds) { sessions.size == 200 && sessions.all? { |session| session.@connection.@come_back } }
         # the clients' sockets are in it
-        ((memory_in_use - before) // 200).should be < 16_000
+        ((memory_in_use - before) // 200).should be < 10_000
         clients.each(&.close)
       end
     end
@@ -484,6 +503,25 @@ describe HTTP2::Server do
         left.send(used_stack)
       end
       left.receive.should be < 16_384
+    end
+
+    it "keeps nothing of the fiber that had it before" do
+      left = Channel(Int32).new
+      spawn do
+        use_stack(20)
+        HTTP2::Server::Memory.clear_stack
+        left.send(left_by_use_stack(3000))
+      end
+      left.receive.should eq(0)
+    end
+  end
+
+  describe ".give_memory_back" do
+    it "returns what was collected to the system" do
+      fill_memory
+      before = memory_held
+      HTTP2::Server.give_memory_back
+      (before - memory_held).should be > 32 * 1_048_576
     end
   end
 

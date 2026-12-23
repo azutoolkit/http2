@@ -414,7 +414,7 @@ describe HTTP2::Connection do
     it "makes little for a request and its response" do
       peer = Peer.ready
       peer.window_update(0, 10_000_000)
-      body, output = Bytes.new(40_000), IO::Memory.new
+      body, output = Bytes.new(40_000), HTTP2::Output.new
       serve = ->(id : Int32) do
         stream = peer.request!(id)
         peer.respond(stream, end_stream: false)

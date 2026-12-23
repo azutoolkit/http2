@@ -28,22 +28,26 @@ class Target
   getter addresses : Array(Socket::IPAddress)
   property? leaving = false
 
-  def initialize
-    @servers = Array.new(2) { make }
+  # Its connections stay on one of the server's *threads*, or move between those
+  # of one context.
+  def initialize(threads : Int32)
+    @servers = Array.new(2) { make(threads) }
     @addresses = [@servers[0].bind_tcp("127.0.0.1", 0), @servers[1].bind_tls("127.0.0.1", 0, Certificate.context)]
     @servers.each { |server| THREADS.spawn { server.listen } }
   end
 
-  private def make : HTTP::Server
+  private def make(threads : Int32) : HTTP::Server
     server = HTTP::Server.new do |context|
       case context.request.path
       when "/echo"  then IO.copy(context.request.body.not_nil!, context.response)
       when "/large" then context.response.write(PATTERN)
+      when "/reuse" then reuse(context.response)
       when "/slow"  then sleep 20.milliseconds; context.response.print("slow")
       when "/raise" then raise "a bug"
       else               context.response.print("hello")
       end
     end
+    server.threads = threads
     server.http2_cleartext = true
     server.http2.stall_timeout = LIMIT
     server.http2.read_timeout = LIMIT
@@ -54,6 +58,23 @@ class Target
     server
   end
 
+  # Writes the pattern from memory that is used again as soon as it can be, also
+  # when the client is lost.
+  private def reuse(io : IO) : Nil
+    memory = Bytes.new(40_000)
+    rest = PATTERN
+    until rest.empty?
+      part = memory[0, Math.min(memory.size, rest.size)]
+      rest[0, part.size].copy_to(part)
+      begin
+        io.write(part)
+      ensure
+        memory.fill(255_u8)
+      end
+      rest += part.size
+    end
+  end
+
   def stop : Nil
     @leaving = true
     @servers.each(&.close)
@@ -62,13 +83,14 @@ class Target
 end
 
 class Soak
+  @rounds = 0
   getter served = 0
   getter failures = Hash(String, Int32).new(0)
   getter visits = Hash(String, Int32).new(0)
 
   def round(length : Time::Span) : Nil
     ends = Time.instant + length
-    target = Target.new
+    target = Target.new((@rounds += 1).odd? ? 1 : 4)
     clients = WaitGroup.new
     40.times do |i|
       clients.spawn do
@@ -113,15 +135,15 @@ class Soak
       expect(response.ended? && response.text == body, how(name, client, response, body.to_slice), target)
     when 6
       name, good = "download", true
-      response = client.get("/large")
+      response = client.get({"/large", "/reuse"}.sample(random))
       expect(response.ended? && response.body.to_slice == PATTERN, how(name, client, response, PATTERN), target)
     when 7
       name = "cancelled"
-      8.times { client.reset(client.request("GET", %w(/large /slow /).sample(random))) }
+      8.times { client.reset(client.request("GET", %w(/large /reuse /slow /).sample(random))) }
       client.wait(client.request("GET", "/"))
     when 8
       name = "vanished"
-      client.request("GET", "/large")
+      client.request("GET", "/reuse")
       client.request("POST", "/echo", body: "part", end_stream: false)
       random.rand(5).times { client.read }
     when 9
@@ -132,7 +154,7 @@ class Soak
     when 10
       name = "greedy"
       client.reading = false
-      50.times { client.window_update(client.request("GET", "/large"), 1_000_000) }
+      50.times { client.window_update(client.request("GET", "/reuse"), 1_000_000) }
       20.times { client.window_update(0, 1000); client.read }
     when 11
       name = "slow"

@@ -7,8 +7,12 @@ private alias Flag = HTTP2::Frame::Flag
 # Sends frames chosen at random, mostly plausible ones, while handlers chosen
 # at random read and answer. Whatever happens, the server may only refuse the
 # connection with a `ConnectionError`, and may never send more than it was
-# allowed to, on a stream it may not use, or a frame out of order.
+# allowed to, on a stream it may not use, a frame out of order, or memory that a
+# handler has got back.
 private class Fuzzer
+  # What handlers write over the memory they lent, once it is theirs again.
+  REUSED = 0xee_u8
+
   @peer : Peer
   @streams = [] of HTTP2::Stream
   @next_id = 1_u32
@@ -19,7 +23,10 @@ private class Fuzzer
   # Streams the server ended.
   @ended = Set(UInt32).new
   @answering = Set(UInt32).new
+  # What handlers lent, and wait for.
+  @loans = {} of HTTP2::Stream => Bytes
   getter requests = 0
+  getter returns = 0
 
   def initialize(@random : Random)
     @peer = Peer.ready(stream_window_size: @random.rand(1..70_000), max_concurrent_streams: @random.rand(1..20),
@@ -29,7 +36,8 @@ private class Fuzzer
   def run(steps : Int32) : Nil
     steps.times do
       @random.rand(3) == 0 ? handler_step : client_step
-      check(@peer.output(@random.rand(1..50_000))) if @random.rand(3) == 0
+      output if @random.rand(3) == 0
+      reclaim
     end
     check(@peer.output)
   rescue ex : HTTP2::ConnectionError
@@ -38,6 +46,33 @@ private class Fuzzer
     last.name.should eq("GOAWAY")
     last.code.should eq(ex.code)
     @streams.each { |stream| @peer.connection.open?(stream).should be_false }
+  end
+
+  # Handlers go on, and the client may cancel, while the system still reads what
+  # was taken.
+  private def output : Nil
+    frames = @peer.output(@random.rand(1..50_000)) do
+      @random.rand(4).times do
+        @random.next_bool ? handler_step : on_stream { |id| @peer.reset(id) }
+        reclaim
+      end
+    end
+    check(frames)
+  end
+
+  private def reclaim : Nil
+    @loans.reject! do |stream, bytes|
+      returned = begin
+        @peer.connection.returned?(stream)
+      rescue IO::Error
+        # it won't be sent
+        true
+      end
+      next false unless returned
+      @returns += 1
+      bytes.fill(REUSED)
+      true
+    end
   end
 
   private def client_step : Nil
@@ -130,13 +165,21 @@ private class Fuzzer
   end
 
   private def handler_step : Nil
+    # mostly those that are open: soon most are not
+    @streams.reject! { |stream| !@peer.connection.open?(stream) && !@loans.has_key?(stream) } if @random.rand(5) == 0
     return unless stream = @streams.empty? ? nil : @streams.sample(@random)
-    case @random.rand(6)
+    # its handler waits, or gives up
+    return (@peer.connection.cancel(stream, HTTP2::ErrorCode::CANCEL) if @random.rand(10) == 0) if @loans.has_key?(stream)
+    case @random.rand(8)
     when 0, 1 then @peer.connection.read(stream, Bytes.new(@random.rand(1..5000)))
     when 2
       return unless @answering.add?(stream.id)
       @peer.respond(stream, @random.rand(4) == 0)
     when 3, 4 then @peer.connection.write(stream, Bytes.new(@random.rand(0..30_000))) if @answering.includes?(stream.id)
+    when 5, 6
+      @peer.respond(stream) if @answering.add?(stream.id)
+      bytes = Bytes.new(@random.rand(1..(@random.rand(3) == 0 ? 60_000 : 8000)))
+      @loans[stream] = bytes if @peer.connection.lend(stream, bytes)
     else
       if @answering.includes?(stream.id)
         @random.rand(5) == 0 ? @peer.connection.cancel(stream, HTTP2::ErrorCode::INTERNAL_ERROR) : @peer.connection.finish(stream)
@@ -151,6 +194,7 @@ private class Fuzzer
       case frame.name
       when "DATA"
         @ended.includes?(frame.stream_id).should be_false
+        frame.payload.includes?(REUSED).should be_false
         size = frame.payload.size
         size.should be <= Math.max(0, Math.min(@window, @windows[frame.stream_id])) if size > 0
         size.should be <= 16_384
@@ -174,7 +218,7 @@ describe HTTP2::Connection do
     seed = ENV["FUZZ_SEED"]?.try(&.to_u64)
     span = (ENV["FUZZ_SECONDS"]? || "2").to_f.seconds
     deadline = Time.instant + span
-    requests = 0
+    requests = returns = 0
     until Time.instant > deadline
       current = seed || Random.rand(UInt64)
       fuzzer = Fuzzer.new(Random.new(current))
@@ -185,8 +229,11 @@ describe HTTP2::Connection do
         raise ex
       end
       requests += fuzzer.requests
+      returns += fuzzer.returns
       break if seed
     end
-    requests.should be > 100 unless seed
+    next if seed
+    requests.should be > 100
+    returns.should be > 100
   end
 end

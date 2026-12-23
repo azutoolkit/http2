@@ -66,6 +66,10 @@ module HTTP2
 
     # What the response has and the client did not get.
     getter outgoing : ByteQueue
+    # What comes after it, in the memory of a handler that waits until it was
+    # sent, and whether some of it is being sent.
+    property lent = Bytes.empty
+    property? in_flight = false
     getter send_window : Flow::SendWindow
     # Whether the handler found nothing to read since its window last grew.
     property? waited = false
@@ -74,7 +78,7 @@ module HTTP2
     property sent = 0_u64
     property sent_seen = 0_u64
     property data_sent_seen = 0_u64
-    # The response ends after `outgoing`.
+    # The response ends after `outgoing` and `lent`.
     property? ending = false
     # In the connection's queue of streams with something to send.
     property? queued = false
@@ -99,6 +103,16 @@ module HTTP2
       !@receive_window.nil?
     end
 
+    # Bytes of the response that were not sent.
+    def pending : Int32
+      @outgoing.size + @lent.size
+    end
+
+    # The first of them, *limit* at most. There may be more after them.
+    def peek(limit : Int32) : Bytes
+      @outgoing.empty? ? @lent[0, Math.min(limit, @lent.size)] : @outgoing.peek(limit)
+    end
+
     # To be called before `wait_readable`, under the lock that was held to find
     # nothing to read: `notify_readable` needs it too, so that no change is missed.
     def expect_readable : Nil
@@ -120,6 +134,11 @@ module HTTP2
 
     def wait_readable(timeout : Time::Span) : Nil
       (@readable || raise "BUG: `expect_readable` comes first").wait(timeout, "read timed out")
+    end
+
+    # Without a time limit.
+    def wait_writable : Nil
+      (@writable || raise "BUG: `expect_writable` comes first").wait
     end
 
     def wait_writable(timeout : Time::Span) : Nil

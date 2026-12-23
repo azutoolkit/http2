@@ -25,6 +25,7 @@ jobs:
       - run: crystal spec
         env:
           FUZZ_SECONDS: 20
+      - run: CRYSTAL_WORKERS=4 crystal spec
       - run: crystal run --release spec/support/soak.cr -- 15
 
   h2spec:

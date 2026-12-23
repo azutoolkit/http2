@@ -42,6 +42,21 @@ preface ("prior knowledge") get HTTP/2.
 `server.close` tells HTTP/2 clients to open no more requests and serves those in flight. To wait for them before the
 program exits, call `server.http2_server.shutdown` after it.
 
+### Several cores
+
+```crystal
+server.threads = Fiber::ExecutionContext.default_workers_count # one for each core, or CRYSTAL_WORKERS
+```
+
+Each connection, over HTTP/1.1 too, is then served by one of as many threads: the one with the fewest. Set it before the
+server listens. Handlers of different connections run at the same time, so what they share needs a lock. Those of one
+connection do not: one connection uses one core at most, and a handler that computes for long keeps the others of its
+thread waiting.
+
+Resizing the default execution context instead hardly helps, for HTTP/1.1 no more than here: as of Crystal 1.22, its
+threads mostly take turns. Several processes that share a port
+(`server.bind_tls(host, port, context, reuse_port: true)`) were faster still when measured, and share nothing.
+
 ### The order of responses
 
 Clients say what they need first with the `Priority` header and PRIORITY_UPDATE frames
@@ -78,11 +93,11 @@ to the Internet.
 | `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
 | `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers; one whose handler keeps up may use three quarters of the connection's |
 | `max_connection_window_size` | 4 MiB | what the connection's window may grow to for an upload from so far away that it would wait otherwise |
-| `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
+| `send_buffer_size` | 64 KiB | response written ahead of the client, in writes below 16 KiB; writes wait above it |
 | `connection_send_buffer_size` | 512 KiB | memory for that of all responses of a connection; above it, each still gets one frame (16 KiB) |
 | `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |
 | `read_timeout` | 30 s | the rest of a frame, or of a header section |
-| `write_timeout` | 30 s | one write to the socket; also all that is left to send once a connection has ended |
+| `write_timeout` | 30 s | one write to the socket, a large one longer if the client keeps to `min_transfer_rate`; also all that is left to send once a connection has ended |
 | `stall_timeout` | 30 s | a handler waiting for the client; a silent client with requests in flight is sent a PING |
 | `min_transfer_rate` | 1024 B/s | request bodies and responses slower than this end once their waits add up to `stall_timeout`; 0 turns it off |
 | `idle_timeout` | 60 s | a connection without requests, whatever else it sends |
@@ -119,7 +134,7 @@ error. Other reasons are logged at the debug level. The logger is `http2.server`
 
 * `crystal spec`: every example of RFC 7541, appendix C, in both directions; the rules of RFC 9113 frame by frame; the
   floods and time limits above; a server over real sockets, in cleartext and TLS; and a fuzzer (`FUZZ_SECONDS=60` for a
-  longer run, `FUZZ_SEED` to repeat one).
+  longer run, `FUZZ_SEED` to repeat one). With `CRYSTAL_WORKERS=4`, on several threads.
 * A soak test: good, cancelled, stalled, slow, vanishing and misbehaving clients against a server on four threads that is
   restarted under load; no fiber, file or memory may stay behind. `crystal run --release spec/support/soak.cr -- 60`
 * [h2spec](https://github.com/summerwind/h2spec) 2.6.0 in strict mode: 147 of 147 cases, in cleartext and over TLS.
@@ -142,15 +157,24 @@ client can use the first of them at once, while a large record would keep it wai
 A response is handed to the system no sooner than it can nearly be sent (`TCP_NOTSENT_LOWAT`, on Linux), so that a more
 urgent one does not wait behind megabytes that are out of reach.
 
+What a handler writes in pieces of 16 KB or more is not copied: the handler waits while the system takes it from where it
+is, together with the headers of its frames (`writev`). It gets its memory back only when that is over, also when the
+request was cancelled or the client is gone. Over TLS it is copied once, as a record has to be in one piece.
+
 Memory that is used over and over, for what was read, for responses and for what is written, stays with its connection and
 is given up after a second of quiet. It never moves to another connection.
 
-What is left of an idle connection is its state, about 5 KB, and one fiber that waits, with a page of stack (4 KB) in use.
+What is left of an idle connection is its state, about 4 KB, and one fiber that waits, with a page of stack (4 KB) in use.
 It waits without a buffer: the first bytes that come are read onto the stack, and only then there is memory for more. The
 32 KB that the standard library reads a socket into are only there for HTTP/1. OpenSSL keeps about 15 KB more, though it
-gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets). The garbage collector keeps free memory between what
-is in use, so that the server takes 20 to 30 KB for each idle connection in cleartext and 40 to 60 KB over TLS. No timer
-runs for it: `idle_timeout` is a limit on its wait.
+gives its buffers up (`SSL_MODE_RELEASE_BUFFERS`, which Crystal sets). No timer runs for it: `idle_timeout` is a limit on
+its wait.
+
+The garbage collector keeps what was used once for the next time, and does not run while nothing happens. So the server
+takes 20 to 30 KB for each idle connection in cleartext, and about 60 KB over TLS. `HTTP2::Server.give_memory_back` returns
+what is not in use to the system: with 2000 idle connections, 22 KB each became 15 KB, and 64 KB became 37 KB over TLS. It
+stops the server for a moment, a few times: 10 to 20 ms for 1000 connections. So call it when there is nothing to do, for
+example after a peak, not regularly.
 
 `benchmark/run [REVISION]` counts instructions and allocations, takes the time and measures idle connections, next to those
 of another revision.

@@ -1,5 +1,7 @@
 require "openssl"
 require "socket"
+require "../output"
+require "../pace"
 require "./tls"
 
 {% if flag?(:linux) %}
@@ -10,6 +12,13 @@ require "./tls"
 
 {% if flag?(:linux) || flag?(:darwin) || flag?(:bsd) %}
   lib LibC
+    struct HTTP2Vector
+      base : UInt8*
+      size : SizeT
+    end
+
+    fun http2_writev = writev(fd : Int, vectors : HTTP2Vector*, count : Int) : SSizeT
+
     HTTP2_MSG_PEEK     = 0x2
     HTTP2_MSG_DONTWAIT = {{ flag?(:linux) ? 0x40 : 0x80 }}
   end
@@ -24,7 +33,13 @@ module HTTP2
       # reach: a more urgent response waits until all of it was sent.
       UNSENT_SIZE = 131_072
 
+      # Pieces for one call: as many as the output of a connection has.
+      VECTORS = 64
+
       @tls : Tls?
+      @write_timeout = 30.seconds
+      # What the client has to take in a second while something large is sent.
+      property write_rate = 0
 
       def initialize(@io : IO)
         disable_delay
@@ -116,6 +131,7 @@ module HTTP2
       end
 
       def write_timeout=(span : Time::Span) : Nil
+        @write_timeout = span
         io = @io
         io.write_timeout = span if io.responds_to?(:write_timeout=)
       end
@@ -135,6 +151,79 @@ module HTTP2
         io.write(slice)
         io.flush
       end
+
+      # Sends *output*.
+      def write(output : Output) : Nil
+        return write(output.head.to_slice) if output.pieces.empty?
+        {% if LibC.has_method?(:http2_writev) %}
+          if socket = @io.as?(Socket)
+            return write_vectors(socket, output)
+          end
+        {% end %}
+        output.each { |bytes| write(bytes) }
+      end
+
+      # Whether it can send what is in several places at once. TLS can't: each
+      # would become a record of its own.
+      def takes_pieces? : Bool
+        {% if LibC.has_method?(:http2_writev) %}
+          @io.is_a?(Socket)
+        {% else %}
+          false
+        {% end %}
+      end
+
+      {% if LibC.has_method?(:http2_writev) %}
+        private def write_vectors(socket : Socket, output : Output) : Nil
+          memory = uninitialized LibC::HTTP2Vector[VECTORS]
+          vectors = memory.to_slice
+          count = 0
+          output.each do |bytes|
+            if count == VECTORS
+              write_vectors(socket, vectors)
+              count = 0
+            end
+            vectors[count] = LibC::HTTP2Vector.new(base: bytes.to_unsafe, size: LibC::SizeT.new(bytes.size))
+            count += 1
+          end
+          write_vectors(socket, vectors[0, count])
+        end
+
+        private def write_vectors(socket : Socket, vectors : Slice(LibC::HTTP2Vector)) : Nil
+          # made for the first wait: most need none
+          pace = nil
+          until vectors.empty?
+            sent = LibC.http2_writev(socket.fd, vectors, vectors.size)
+            if sent >= 0
+              pace.try(&.moved(sent))
+              vectors = Transport.skip(vectors, sent.to_u64)
+            elsif Errno.value.in?(Errno::EAGAIN, Errno::EWOULDBLOCK)
+              pace ||= Pace.new(@write_timeout, @write_rate)
+              pace.wait do |left|
+                socket.write_timeout = left
+                Crystal::EventLoop.current.wait_writable(socket)
+              end
+            elsif Errno.value != Errno::EINTR
+              raise IO::Error.from_errno("writev", target: socket)
+            end
+          end
+        ensure
+          socket.write_timeout = @write_timeout if pace
+        end
+
+        # What is left of *vectors* after *size* bytes.
+        protected def self.skip(vectors : Slice(LibC::HTTP2Vector), size : UInt64) : Slice(LibC::HTTP2Vector)
+          until vectors.empty? || size < vectors[0].size
+            size -= vectors[0].size
+            vectors += 1
+          end
+          if size > 0
+            first = vectors[0]
+            vectors[0] = LibC::HTTP2Vector.new(base: first.base + size, size: first.size - size)
+          end
+          vectors
+        end
+      {% end %}
 
       # Gives up memory that is only there to be used again. For the fiber that
       # reads.
