@@ -70,6 +70,7 @@ to the Internet.
 | `max_concurrent_streams` | 100 | requests at once on a connection; also how many handlers run for it |
 | `max_header_list_size` | 16 KiB | a larger header section is answered with 431 |
 | `stream_window_size`, `connection_window_size` | 256 KiB, 1 MiB | request bodies received ahead of the handlers; one whose handler keeps up may use three quarters of the connection's |
+| `max_connection_window_size` | 4 MiB | what the connection's window may grow to for an upload from so far away that it would wait otherwise |
 | `send_buffer_size` | 64 KiB | response written ahead of the client; writes wait above it |
 | `connection_send_buffer_size` | 512 KiB | memory for that of all responses of a connection; above it, each still gets one frame (16 KiB) |
 | `handshake_timeout` | 10 s | the TLS handshake (in an `HTTP::Server`, for HTTP/1.1 clients too); then the preface and the first SETTINGS |

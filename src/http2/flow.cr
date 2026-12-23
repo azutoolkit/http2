@@ -27,10 +27,12 @@ module HTTP2
 
     # What this endpoint lets the peer send: what the peer may still send, and
     # what was received and dealt with since the peer was last told. The peer
-    # is told once that makes half of the window.
+    # is told once that makes a quarter of the window: from far away, the other
+    # three can be on their way meanwhile.
     class ReceiveWindow
       # What the peer may still send.
       getter available : Int64
+      getter size : Int32
 
       def initialize(@size : Int32)
         @available = @size.to_i64
@@ -45,12 +47,12 @@ module HTTP2
       end
 
       # Counts data dealt with. Returns the increment to send to the peer, or 0.
-      # It doubles the window as well, while that is under *limit*.
-      def reclaim(size : Int32, limit : Int32 = 0) : Int32
+      # It doubles the window as well, while that is under what the block says.
+      def reclaim(size : Int32, & : -> Int32) : Int32
         @reclaimed += size
-        return 0 if @reclaimed == 0 || @reclaimed < @size // 2
+        return 0 if @reclaimed == 0 || @reclaimed < @size // 4
         increment = @reclaimed
-        if limit > @size
+        if (limit = yield) > @size
           wider = Math.min(@size.to_i64 * 2, limit).to_i
           increment += wider - @size
           @size = wider

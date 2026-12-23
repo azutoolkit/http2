@@ -22,6 +22,11 @@ module HTTP2
       # once there are more.
       property send_buffer_size : Int32 = 65_536
 
+      # What `connection_window_size` may grow to for an upload from far away,
+      # which gets no more than one window through in each round trip. This much
+      # is kept in memory when its handler stops reading.
+      property max_connection_window_size : Int32 = 4_194_304
+
       # Memory all responses of a connection may use for that. Once it is used
       # up, each may still write one frame (16 KiB) ahead.
       property connection_send_buffer_size : Int32 = 524_288

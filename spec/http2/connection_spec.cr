@@ -342,11 +342,41 @@ describe HTTP2::Connection do
         peer.output.each { |frame| window += frame.number if frame.stream_id == 1 }
         most = Math.max(most, window)
       end
-      most.should eq(60_000)
+      # less what was read since the client was last told
+      most.should be_close(60_000, 5_000)
+      most.should be <= 60_000
       # one that does not read gets no more than it had
       peer.request!(3, Peer::POST, end_stream: false)
       peer.data(3, "a" * 10_000)
       peer.said.should be_empty
+    end
+
+    it "widens the connection's window for an upload from far away, up to a limit" do
+      # the window after 20 rounds of what the client may send, each a round trip long
+      after = ->(round_trip : Time::Span, limit : Int32, reads : Bool) do
+        peer = Peer.new(stream_window_size: 10_000, connection_window_size: 80_000, max_connection_window_size: limit)
+        peer.settings
+        peer.output
+        sleep round_trip
+        peer.settings_ack
+        stream = peer.request!(1, Peer::POST, end_stream: false)
+        window, stream_window = 80_000, 10_000
+        20.times do
+          size = Math.min(window, stream_window)
+          (1..size).each_slice(10_000) { |part| peer.data(1, "a" * part.size) }
+          window -= size
+          stream_window -= size
+          read_all(peer, stream) if reads
+          peer.output.each { |frame| frame.stream_id == 1 ? (stream_window += frame.number) : (window += frame.number) }
+        end
+        window
+      end
+      after.call(50.milliseconds, 300_000, true).should be_close(300_000, 150_000)
+      after.call(50.milliseconds, 80_000, true).should be <= 80_000
+      # a line this short needs no more
+      after.call(Time::Span.zero, 300_000, true).should be <= 80_000
+      # nor does a handler that reads nothing get more
+      after.call(50.milliseconds, 300_000, false).should eq(70_000)
     end
 
     it "takes turns between streams" do

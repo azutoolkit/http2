@@ -21,6 +21,10 @@ module HTTP2
     # that of a few streams, or, when there are more, a frame's for each.
     KEPT_MEMORY = 1_048_576
     FEW_STREAMS =         2
+
+    # Within this round trip, a window of 1 MiB lets more than a gigabit through
+    # in a second: a larger one would only take memory.
+    NEARBY = 5.milliseconds
     # The largest identifier of a stream.
     MAX_STREAM_ID = 0x7fff_ffff_u32
     # WINDOW_UPDATE frames that are useful for each DATA frame sent.
@@ -87,6 +91,12 @@ module HTTP2
 
     @max_block_size : Int64
     @max_block_frames : Int64
+
+    # How long the client took to answer the settings: a round trip.
+    @round_trip = Time::Span.zero
+    @started_at = Time.instant
+    # When the client last got more of the connection's window.
+    @topped_up_at = Time.instant
 
     @pings = 0_u64
     @pings_answered = 0_u64
@@ -398,6 +408,7 @@ module HTTP2
     private def settings_acknowledged : Nil
       return spend_control if @settings_acknowledged
       @settings_acknowledged = true
+      @round_trip = Time.instant - @started_at
       @stream_window = @config.stream_window_size
       @streams.each_value(&.receive_window.resize(@stream_window))
     end
@@ -820,25 +831,37 @@ module HTTP2
       stream.notify_writable
     end
 
+    # How large the connection's window may become. A client is told of more once
+    # a quarter of a window is used, and hears of it a round trip later. When the
+    # rest does not last that long it has to wait, and distance, not the line or
+    # the handler, holds its upload back. *stream* may use three quarters of the
+    # window, and three of those can be on their way: a quarter of the whole has
+    # to last for 4/9 of a round trip, and a little more to be sure.
+    private def widest_for_all(stream : Stream?) : Int32
+      return 0 unless stream && stream.waited? && @round_trip > NEARBY
+      Time.instant - @topped_up_at < @round_trip * 0.6 ? @config.max_connection_window_size : 0
+    end
+
     # How large the window of a stream may become. A handler that had to wait for
     # the client gets more ahead of it, so that distance does not hold an upload
     # back. A quarter of the connection's window stays for the others.
     private def widest(stream : Stream) : Int32
       # until it has the settings, the client counts from another window
       return 0 unless @settings_acknowledged && stream.waited?
-      @config.connection_window_size // 4 * 3
+      @receive_window.size // 4 * 3
     end
 
     # Gives the client back what was received and dealt with.
     private def reclaim(size : Int32, stream : Stream? = nil) : Nil
       return if size == 0
-      if (increment = @receive_window.reclaim(size)) > 0
+      if (increment = @receive_window.reclaim(size) { widest_for_all(stream) }) > 0
+        @topped_up_at = Time.instant
         Frame.write_window_update(@control, 0_u32, increment)
         wake
       end
       return unless stream && stream.state.receiving?
 
-      if (increment = stream.receive_window.reclaim(size, widest(stream))) > 0
+      if (increment = stream.receive_window.reclaim(size) { widest(stream) }) > 0
         stream.waited = false
         Frame.write_window_update(@control, stream.id, increment)
         wake
