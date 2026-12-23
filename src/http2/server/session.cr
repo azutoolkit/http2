@@ -22,6 +22,8 @@ module HTTP2
       # How long handlers are called one after the other before other connections
       # have their turn.
       TURN = 1.millisecond
+      # How many of them may begin before the first response is sent.
+      GATHERED = 8
       # How long the client gets to answer that it knows this server is leaving.
       NOTICE_TIMEOUT = 1.second
 
@@ -33,8 +35,9 @@ module HTTP2
       # Fibers that call handlers, and whether one of them is yet to begin.
       @running = 0
       @coming = false
-      # When this connection has to let others run, and whether it has to now.
-      @turn_ends : Time::Instant
+      # Since when this connection lets nobody else run, if more requests wait, and
+      # whether it has to now.
+      @turn_began : Time::Instant?
       @turn_over = false
       # Whether it was given up, and nothing came since.
       @resting = false
@@ -55,7 +58,7 @@ module HTTP2
         @connection = Connection.new(@config)
         @buffers = Buffers.new
         @mutex = Mutex.new
-        @started = @turn_ends = Time.instant
+        @started = Time.instant
       end
 
       # Returns when the connection has ended. The socket is still open. Not
@@ -234,8 +237,8 @@ module HTTP2
       private def write : Nil
         output = Output.new(@transport.takes_pieces?)
         loop do
-          closed = @connection.closed?
-          @connection.take(output, OUTPUT_SIZE)
+          let_requests_begin
+          closed = @connection.take(output, OUTPUT_SIZE)
           if output.size > 0
             send(output)
             @connection.give_up_slow if @connection.slow_ones_due?
@@ -264,6 +267,16 @@ module HTTP2
         give_up
       end
 
+      # What several handlers write goes out together. One after the other, fibers
+      # begin with the requests that came: those that are next go first.
+      private def let_requests_begin : Nil
+        GATHERED.times do
+          # without the lock: nothing depends on it
+          return unless @coming && !@turn_over
+          Response.let_others_run
+        end
+      end
+
       private def send(output : Output) : Nil
         @transport.write(output)
         output.clear
@@ -284,7 +297,6 @@ module HTTP2
       private def dispatch(stream : Stream) : Nil
         @counters.request
         help = @mutex.synchronize do
-          @turn_ends = Time.instant + TURN if @waiting.empty?
           # those cancelled while they waited will never run
           @waiting.reject! { |waiting| !@connection.open?(waiting) } if @waiting.size >= @config.max_concurrent_streams
           @waiting.push(stream)
@@ -313,9 +325,9 @@ module HTTP2
         # connections. This does, and no other fiber starts meanwhile.
         Fiber.yield if @mutex.synchronize { @turn_over }
         @mutex.synchronize do
-          @coming = false
-          @turn_ends = Time.instant + TURN if @turn_over
-          @turn_over = false
+          @coming = @turn_over = false
+          # that this one runs means that others could
+          @turn_began = nil
         end
         while stream = next_waiting
           handle(stream)
@@ -329,7 +341,7 @@ module HTTP2
       private def next_waiting : Stream?
         help = false
         stream = @mutex.synchronize do
-          @turn_over = true if !@waiting.empty? && Time.instant > @turn_ends
+          @turn_over ||= turn_over?
           until @turn_over
             waiting = @waiting.shift?
             break if waiting.nil? || @connection.open?(waiting)
@@ -340,6 +352,15 @@ module HTTP2
         start_fiber if help
         leave unless stream
         stream
+      end
+
+      private def turn_over? : Bool
+        if @waiting.size < 2
+          @turn_began = nil
+          return false
+        end
+        now = Time.instant
+        now - (@turn_began ||= now) > TURN
       end
 
       # Leaves what waits to another fiber.

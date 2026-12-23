@@ -531,13 +531,15 @@ module HTTP2
     # urgent streams first. Of those as urgent, the ones their client wants whole
     # get every other frame, one stream after the other, and the rest take turns.
     #
-    # `give_back` has to follow when it was sent, or never will be.
-    def take(output : Output, room : Int32) : Nil
+    # `give_back` has to follow when it was sent, or never will be. Returns whether
+    # that is the end: the connection is closed.
+    def take(output : Output, room : Int32) : Bool
       @mutex.synchronize do
         loop do
           take_control(output)
           break if output.size >= room || !take_data(output)
         end
+        @closed
       end
     end
 
@@ -763,6 +765,7 @@ module HTTP2
 
     # Whether it is time for `give_up_slow`, though there is something to send.
     def slow_ones_due? : Bool
+      return false if @finished == 0
       @mutex.synchronize do
         return false if @finished == 0
         now = Time.instant
@@ -773,6 +776,8 @@ module HTTP2
     # Cuts responses short that no handler waits for, and whose client takes them
     # too slowly. Returns when to look again, or nil if there are none.
     def give_up_slow : Time::Span?
+      # `finish` wakes who asks here after it changed this
+      return if @finished == 0
       @mutex.synchronize do
         @look_at = nil
         return if @finished == 0
