@@ -98,6 +98,16 @@ describe HTTP2::Message do
     end
   end
 
+  it "makes nothing of response headers but the list of them, and their names in lower case" do
+    headers = HTTP::Headers.new
+    30.times { |i| headers["x-field-#{i}"] = "value #{i}" }
+    HTTP2::Message.response(HTTP::Status::OK, headers)
+    before = GC.stats.total_bytes
+    100.times { HTTP2::Message.response(HTTP::Status::OK, headers) }
+    # the list grows as fields are added
+    ((GC.stats.total_bytes - before) // 100).should be < 2000
+  end
+
   it "makes lowercase response fields without those of a connection" do
     headers = HTTP::Headers{"Content-Type" => "text/plain", "Connection" => "close", "Transfer-Encoding" => "chunked", "Set-Cookie" => ["a=1", "b=2"]}
     HTTP2::Message.response(HTTP::Status::NOT_FOUND, headers).should eq(
